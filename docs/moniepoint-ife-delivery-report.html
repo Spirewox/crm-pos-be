@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Moniepoint Ife Terminal Delivery Report</title>
+  <style>
+    @page { size: A4; margin: 18mm 16mm; }
+    body {
+      font-family: "Segoe UI", Arial, Helvetica, sans-serif;
+      color: #111;
+      font-size: 11pt;
+      line-height: 1.45;
+      margin: 0;
+    }
+    h1 { font-size: 18pt; margin: 0 0 8px; }
+    h2 { font-size: 13pt; margin: 22px 0 8px; border-bottom: 1px solid #ccc; padding-bottom: 4px; }
+    p, li { margin: 0 0 8px; }
+    ul { margin: 0 0 10px; padding-left: 18px; }
+    .meta { margin-bottom: 16px; }
+    .meta div { margin: 2px 0; }
+    code, pre {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 9.5pt;
+    }
+    pre {
+      background: #f5f5f5;
+      border: 1px solid #ddd;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0 0 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 0 0 12px;
+      font-size: 9.5pt;
+    }
+    th, td {
+      border: 1px solid #ccc;
+      padding: 6px 7px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th { background: #f0f0f0; }
+    .note { color: #333; }
+  </style>
+</head>
+<body>
+  <h1>Moniepoint Ife Terminal Delivery Report</h1>
+  <div class="meta">
+    <div><strong>Location:</strong> Ife</div>
+    <div><strong>Till:</strong> Till 2 (<code>dev-qmifiwwg</code>)</div>
+    <div><strong>Terminal serial used:</strong> <code>D300250205037791</code></div>
+    <div><strong>Observed terminal hardware ID:</strong> <code>19843508</code></div>
+    <div><strong>Business Owner ID observed:</strong> <code>4907714</code></div>
+    <div><strong>Business ID:</strong> not yet confirmed</div>
+    <div><strong>Inbound webhooks received by our backend:</strong> 0</div>
+  </div>
+  <p class="note">No API keys, client secrets, webhook secrets, or access tokens are included in this report.</p>
+
+  <h2>1. What was configured on the Moniepoint business dashboard</h2>
+  <ol>
+    <li>Opened Moniepoint business settings and enabled <strong>ERP Integration</strong>.</li>
+    <li>Under <strong>POS Settings → Developer</strong>, created API clients:
+      <ul>
+        <li>Sandbox client first</li>
+        <li>Later a separate Live/production client</li>
+      </ul>
+    </li>
+    <li>Created a webhook subscription for Purchase and POS Transfers.</li>
+    <li>Sandbox webhook callback URL used:
+      <pre>https://crm-pos-be-dev.up.railway.app/pos/webhooks/moniepoint/vfce</pre>
+    </li>
+    <li>Terminal serial was taken from the POS machine sticker labelled <strong>SN:</strong>
+      <pre>D300250205037791</pre>
+    </li>
+    <li>Terminal Moniepoint app version observed: <strong>1.16.7</strong>.</li>
+    <li>Terminal was later confirmed online with internet connected and Moniepoint app open during retries.</li>
+  </ol>
+
+  <h2>2. How our system authenticates</h2>
+  <p>Successful authentication uses the Developer client-credentials flow:</p>
+  <pre>POST https://channel.moniepoint.com/v1/auth
+Content-Type: application/json</pre>
+  <pre>{
+  "clientId": "&lt;live or sandbox Client ID&gt;",
+  "clientSecret": "&lt;matching client secret&gt;"
+}</pre>
+  <p>Moniepoint returns an access token. That token is then used as:</p>
+  <pre>Authorization: Bearer &lt;accessToken&gt;</pre>
+  <ul>
+    <li>Sending the secret directly as a bearer token to <code>api.pos.moniepoint.com</code> failed with <strong>401</strong>.</li>
+    <li>The working host for this Developer client is <strong><code>https://channel.moniepoint.com</code></strong>.</li>
+    <li>Auth succeeds for both sandbox and live clients.</li>
+  </ul>
+
+  <h2>3. How the push request is made</h2>
+  <p>After authentication, payment requests are sent as:</p>
+  <pre>POST https://channel.moniepoint.com/v1/transactions
+Authorization: Bearer &lt;accessToken&gt;
+Content-Type: application/json</pre>
+  <p>Example for the latest live card test:</p>
+  <pre>{
+  "terminalSerial": "D300250205037791",
+  "amount": 10000,
+  "merchantReference": "IFE-LIVE-CARD-100-20261110131023",
+  "transactionType": "PURCHASE",
+  "paymentMethod": "CARD_PURCHASE"
+}</pre>
+  <p><code>amount</code> is in <strong>kobo</strong> (<code>10000</code> = ₦100).</p>
+  <p>Status is then checked with:</p>
+  <pre>GET https://channel.moniepoint.com/v1/transactions/merchants/{merchantReference}
+Authorization: Bearer &lt;accessToken&gt;</pre>
+  <p>Business ID / Business Owner ID are <strong>not</strong> included in the push body. They are only relevant later for webhook validation.</p>
+
+  <h2>4. Attempts and results</h2>
+  <h3>Sandbox checkout transfers (₦11,500)</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Reference</th>
+        <th>Method</th>
+        <th>HTTP</th>
+        <th>Later status</th>
+        <th>Terminal prompt</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>MP-6aedef35750ff0e2a304b20e</code></td>
+        <td><code>POS_TRANSFER</code></td>
+        <td>202 Accepted</td>
+        <td>PENDING</td>
+        <td>Not seen</td>
+      </tr>
+      <tr>
+        <td><code>MP-6aedf527f915792125313860</code></td>
+        <td><code>POS_TRANSFER</code></td>
+        <td>202 Accepted</td>
+        <td>PENDING</td>
+        <td>Not seen</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Live isolated tests (₦100)</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Reference</th>
+        <th>Method</th>
+        <th>Serial</th>
+        <th>HTTP</th>
+        <th>Status</th>
+        <th>Queue</th>
+        <th>Hardware ID</th>
+        <th>Prompt</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>IFE-LIVE-100-20261106-01</code></td>
+        <td><code>POS_TRANSFER</code></td>
+        <td><code>D300250205037791</code></td>
+        <td>202</td>
+        <td>PENDING</td>
+        <td>QUEUED</td>
+        <td>present</td>
+        <td>Not seen</td>
+      </tr>
+      <tr>
+        <td><code>IFE-LIVE-CARD-100-20261106-01</code></td>
+        <td><code>CARD_PURCHASE</code></td>
+        <td><code>D300250205037791</code></td>
+        <td>202</td>
+        <td>PENDING</td>
+        <td>QUEUED</td>
+        <td><code>19843508</code></td>
+        <td>Not seen</td>
+      </tr>
+      <tr>
+        <td><code>IFE-LIVE-CARD-100-20261110130142</code></td>
+        <td><code>CARD_PURCHASE</code></td>
+        <td><code>D300250205037791</code></td>
+        <td>202</td>
+        <td>PENDING</td>
+        <td>QUEUED</td>
+        <td><code>19843508</code></td>
+        <td>Not seen</td>
+      </tr>
+      <tr>
+        <td><code>IFE-LIVE-CARD-100-20261110130604</code></td>
+        <td><code>CARD_PURCHASE</code></td>
+        <td><code>D300250205037791</code></td>
+        <td>202</td>
+        <td>PENDING</td>
+        <td>QUEUED</td>
+        <td><code>19843508</code></td>
+        <td>Not seen</td>
+      </tr>
+      <tr>
+        <td><code>IFE-LIVE-CARD-100-20261110131023</code></td>
+        <td><code>CARD_PURCHASE</code></td>
+        <td><code>D300250205037791</code></td>
+        <td>202</td>
+        <td>PENDING</td>
+        <td>QUEUED</td>
+        <td><code>19843508</code></td>
+        <td>Not seen</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>Serial controls</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Serial tried</th>
+        <th>Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>D300250205037791</code></td>
+        <td>Accepted (<code>202</code>) and queued</td>
+      </tr>
+      <tr>
+        <td><code>D300</code></td>
+        <td>Rejected (<code>400</code>)</td>
+      </tr>
+      <tr>
+        <td><code>D300250205037792</code></td>
+        <td>Rejected (<code>400</code>)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Moniepoint recognises the full sticker serial for this client, but accepted requests remain queued without a visible terminal prompt.</p>
+
+  <h2>5. Typical status response on accepted requests</h2>
+  <p>For the accepted full-serial requests, status lookup returns fields equivalent to:</p>
+  <pre>{
+  "merchantReference": "IFE-LIVE-CARD-100-20261110131023",
+  "terminalSerial": "D300250205037791",
+  "terminalHardwareId": 19843508,
+  "requestAmount": 10000,
+  "actualAmount": null,
+  "requestPaymentMethod": "CARD_PURCHASE",
+  "actualPaymentMethod": null,
+  "processingStatus": "PENDING",
+  "queueStatus": "QUEUED",
+  "responseCode": null,
+  "businessOwnerId": 4907714
+}</pre>
+  <p><code>clientId</code> in the status response matches the live client used for the live tests.</p>
+
+  <h2>6. What this establishes</h2>
+  <p><strong>Working on our side:</strong></p>
+  <ul>
+    <li>ERP Integration was enabled in the business dashboard</li>
+    <li>Developer client authentication succeeds</li>
+    <li>Transaction create returns <strong>202 Accepted</strong></li>
+    <li>Status lookup returns <strong>200</strong> with matching serial and hardware ID</li>
+    <li>Wrong serials are rejected</li>
+  </ul>
+  <p><strong>Not established:</strong></p>
+  <ul>
+    <li>That the physical terminal ever received or displayed the request</li>
+    <li>That webhook delivery is working (0 inbound deliveries so far)</li>
+    <li>That Business ID is available for webhook validation</li>
+  </ul>
+  <p>Important: missing Business ID does <strong>not</strong> explain the missing terminal prompt, because it is not part of the push request.</p>
+</body>
+</html>
