@@ -154,6 +154,50 @@ The till restores its existing receipt polling notices when the Redis
 subscription drops or heartbeat acknowledgements stop. Visual notices remain
 available when the browser denies access to notification storage.
 
+## Browser push notifications
+
+Tills that opt in also get each new live notice as a system notification,
+including when the POS app is closed. This is standard Web Push with VAPID
+(`web-push`), no Firebase.
+
+Configure the API **and** the events worker with:
+
+| Variable | Meaning |
+| --- | --- |
+| `VAPID_PUBLIC_KEY` | POS public key, served by `GET /pos/push/key` |
+| `VAPID_PRIVATE_KEY` | POS private key. Keep it secret |
+| `VAPID_SUBJECT` | `mailto:` or `https://` contact for the push services |
+
+Push is off unless all three are set. POS must use its **own** VAPID pair,
+generated with `npx web-push generate-vapid-keys`. Do not reuse the Sales OS
+(CRM) keys: each backend keeps its own queue, notices and push setup, and
+rotating one app's keys must not break the other's subscriptions. Rotating the
+POS pair invalidates existing subscriptions; tills re-subscribe on the next
+sign-in, after a cashier already granted permission.
+
+Endpoints (PIN session required, except the key):
+
+- `GET /pos/push/key` returns `{ enabled, publicKey }`.
+- `POST /pos/push/subscribe` with the browser's `PushSubscription` JSON binds
+  that browser to the signed-in cashier, till and location in
+  `pos_push_subscriptions` (unique per endpoint). Signing in as another
+  cashier on the same till moves the subscription over.
+- `POST /pos/push/unsubscribe` with `{ endpoint }` removes it.
+
+Only browser push-service hosts are accepted as endpoints, over https with no
+custom port: `fcm.googleapis.com`, `push.services.mozilla.com`,
+`notify.windows.com`, `push.apple.com` and their subdomains. This keeps the
+worker from sending requests to arbitrary or internal URLs.
+
+The events worker pushes after it publishes a `notification.ready.v1` notice
+to the live channel. Recipients follow the live socket rules for tills:
+`till` notices go to that till, `location-role` notices to manager sessions on
+tills at that location, `personal` notices to the user's subscriptions.
+Subscriptions on revoked tills are skipped. Each notice is claimed once with
+`pushedAt` on `pos_live_notices`, so redelivery or a replayed event never
+pushes it twice, and notices older than one hour are not pushed. Push is best
+effort: a failure is logged as `pos_push_failed` and never fails the event.
+Subscriptions the push service reports as gone (404/410) are deleted.
 ## Run the processors in the POS API service
 
 On the POS service running `start:prod`, set `EVENT_REDIS_URL` and opt in to

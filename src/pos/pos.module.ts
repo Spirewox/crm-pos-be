@@ -1,5 +1,8 @@
 import { Module } from '@nestjs/common';
-import { MongooseModule } from '@nestjs/mongoose';
+import { getConnectionToken, MongooseModule } from '@nestjs/mongoose';
+import type { Connection } from 'mongoose';
+import { PosPush } from '../events/pos-push';
+import { POS_PUSH, PushController } from './push.controller';
 import { JwtModule } from '@nestjs/jwt';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { PosController } from './pos.controller';
@@ -71,8 +74,13 @@ import {
       }),
     }),
   ],
-  controllers: [PosController, CheckoutController, TransactionsController, PaymentAuditController],
+  controllers: [PosController, CheckoutController, TransactionsController, PaymentAuditController, PushController],
   providers: [PosService, PosPasskeyService, PosTransferService, PosJwtGuard, CheckoutService, TransactionsService,
-    PspAuditService, { provide: 'PSP_AUDIT', useExisting: PspAuditService }, { provide: APP_FILTER, useClass: PaymentAuditFilter }],
+    PspAuditService, { provide: 'PSP_AUDIT', useExisting: PspAuditService }, { provide: APP_FILTER, useClass: PaymentAuditFilter },
+    { provide: POS_PUSH, inject: [getConnectionToken()], useFactory: async (db: Connection) => {
+      const push = new PosPush(db.db!);
+      if (push.enabled) await push.ensureIndexes();
+      return push;
+    } }],
 })
 export class PosModule {}

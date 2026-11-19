@@ -151,7 +151,12 @@ export async function cleanupFailedEventJob(
   return true;
 }
 
-export async function processEvent(outbox: EventOutbox, job: Job<EventJob>, publishNotice?: (id: string) => Promise<unknown>) {
+export async function processEvent(
+  outbox: EventOutbox,
+  job: Job<EventJob>,
+  publishNotice?: (id: string) => Promise<unknown>,
+  pushNotice?: (id: string) => Promise<unknown>,
+) {
   const { eventId, generation } = job.data ?? {};
   if (
     !isEventId(eventId) ||
@@ -187,6 +192,13 @@ export async function processEvent(outbox: EventOutbox, job: Job<EventJob>, publ
       failureCode = 'notice_publish_error';
       if (!event.noticeId || !publishNotice) throw new Error(failureCode);
       await publishNotice(event.noticeId.toString());
+      // Browser push is best effort and claims each notice once, so a failed
+      // or repeated push never fails or repeats the event.
+      if (pushNotice) {
+        await pushNotice(event.noticeId.toString()).catch(() =>
+          eventLog('warn', 'pos_push_failed', { ...trace, code: 'push_error' }),
+        );
+      }
     }
     // The diagnostic has no external side effect. Its conditional completion
     // is the result, so a repeat delivery cannot apply the result twice.

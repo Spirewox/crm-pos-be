@@ -3,6 +3,7 @@ import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 import { createConnection, type Connection } from 'mongoose';
 import { liveChannel } from './live-notices';
+import { PosPush } from './pos-push';
 import {
   eventLog,
   cleanupFailedEventJob,
@@ -71,6 +72,8 @@ export async function runPosEvents(mode: 'relay' | 'worker', db: Connection, red
         await queue.close();
       }
     } else {
+      const push = new PosPush(db.db!);
+      if (push.enabled) await push.ensureIndexes();
       const worker = new Worker<EventJob>(
         eventQueue,
         (job) =>
@@ -79,6 +82,7 @@ export async function runPosEvents(mode: 'relay' | 'worker', db: Connection, red
             job,
             (id) =>
               redis.publish(liveChannel, JSON.stringify({ noticeId: id })),
+            push.enabled ? (id) => push.sendNotice(id) : undefined,
           ),
         {
           connection: redis,
