@@ -1457,6 +1457,7 @@ export class PosService {
           counted_by: payload.countedBy,
           counted_at: payload.countedAt ? new Date(payload.countedAt) : new Date(),
           variances,
+          expected_product_count: products.length,
         },
       },
       { upsert: true, returnDocument: 'after' },

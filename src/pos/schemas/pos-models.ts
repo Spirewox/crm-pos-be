@@ -51,6 +51,7 @@ export const PosStockCountSchema = new Schema(
     counted_by: String,
     counted_at: Date,
     variances: { type: Schema.Types.Mixed, default: {} },
+    expected_product_count: Number,
   },
   { collection: 'pos_stock_counts', timestamps: true },
 );
