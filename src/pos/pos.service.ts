@@ -698,6 +698,7 @@ export class PosService {
       if (!product || String(product.hub) !== hubId) {
         throw new ForbiddenException('A product on this sale is not stocked at this location');
       }
+      if (product.is_active === false) throw new ConflictException('This product is archived.');
       const batches = await this.openBatches(product);
       const carton = isCartonUnit(product.unit_of_measure);
       const saleUnit = carton
