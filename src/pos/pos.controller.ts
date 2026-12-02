@@ -62,6 +62,16 @@ export class PosController {
     return this.posService.verifyPin(body);
   }
 
+  /** A supervisor's username/PIN check for approvals on this till session; signs no one in. */
+  @UseGuards(PosJwtGuard)
+  @Post('auth/supervisor')
+  verifySupervisor(
+    @PosUser() user: PosJwtPayload,
+    @Body() body: { username?: string; email?: string; pin?: string },
+  ) {
+    return this.posService.verifySupervisor(user, body);
+  }
+
   @Get('catalog')
   catalog(
     @Query('hubId') hubId?: string,
