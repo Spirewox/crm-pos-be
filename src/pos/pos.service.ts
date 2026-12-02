@@ -19,6 +19,11 @@ import { PosPasskeyService } from './pos-passkey.service';
 const POS_ROLES = new Set(['cashier', 'hub_manager']);
 const PIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const PIN_ATTEMPT_LIMIT = 8;
+/** Permissions each till role holds fully, mirroring the till's permission matrix. */
+const POS_FULL_PERMISSIONS: Record<'cashier' | 'manager', readonly string[]> = {
+  cashier: [],
+  manager: ['discount.approve', 'refund.approve'],
+};
 
 type RoleDoc = { _id: Types.ObjectId; name?: string; label?: string };
 type UserDoc = {
@@ -416,6 +421,67 @@ export class PosService {
     throw new ForbiddenException('Your staff account is not assigned to this till’s location. Ask a manager to check your location assignment.');
   }
 
+  /**
+   * Checks a staff member's username/PIN against their stored pin_hash and resolves
+   * them at the till's location. Signs no one in: callers decide what a match grants.
+   */
+  private async checkStaffPin(
+    dto: { userId?: string; username?: string; email?: string },
+    pin: string,
+    tillHubId: string,
+  ) {
+    const identifier = (dto.userId || dto.username || dto.email || '').toString().trim().toLowerCase();
+    if (!identifier) throw new BadRequestException('Username is required');
+    this.assertPinRateLimit(identifier);
+
+    let user: UserDoc | null = null;
+    if (dto.userId && Types.ObjectId.isValid(dto.userId)) {
+      user = await this.userModel.findById(dto.userId).populate('role');
+    } else {
+      user = await this.userModel
+        .findOne({ $or: [{ username: identifier }, { email: identifier }] })
+        .populate('role');
+    }
+    if (!user || user.is_active === false) throw new UnauthorizedException('Invalid PIN');
+
+    const hub = await this.getHubForUser(user, tillHubId);
+
+    const role = user.role as RoleDoc | undefined;
+    const mapped = this.toStaff(user, role?.name, String(hub._id));
+    if (!mapped) throw new UnauthorizedException('Invalid PIN');
+    if (!user.pin_hash) throw new UnauthorizedException('Till PIN is not set for this user');
+    const ok = await bcrypt.compare(pin, user.pin_hash);
+    if (!ok) throw new UnauthorizedException('Invalid PIN');
+    return { user, hub, mapped };
+  }
+
+  /**
+   * A supervisor authorises an action on another person's till session, such as a
+   * discount above the approval threshold. Checks their username/PIN at the session's
+   * location without signing them in or issuing a till token.
+   */
+  async verifySupervisor(actor: PosJwtPayload, dto: { username?: string; email?: string; pin?: string }) {
+    const pin = String(dto.pin ?? '').trim();
+    if (!/^\d{4}$/.test(pin)) throw new BadRequestException('PIN must be 4 digits');
+    await this.assertDeviceHub(actor.deviceId, actor.hubId);
+    let mapped: NonNullable<ReturnType<PosService['toStaff']>>;
+    try {
+      ({ mapped } = await this.checkStaffPin({ username: dto.username, email: dto.email }, pin, actor.hubId));
+    } catch (err) {
+      if (err instanceof ForbiddenException) {
+        throw new ForbiddenException('This supervisor is not assigned to this till’s location');
+      }
+      throw err;
+    }
+    const permissions = [...POS_FULL_PERMISSIONS[mapped.role]];
+    return {
+      approver: { id: mapped.id, name: mapped.name, role: mapped.role },
+      hubId: actor.hubId,
+      permissions,
+      canApproveDiscount: permissions.includes('discount.approve'),
+    };
+  }
+
   async verifyPin(dto: {
     hubId?: string;
     storeId?: string;
@@ -439,28 +505,7 @@ export class PosService {
       await this.passkeys.verifyAssertion(deviceId, dto.assertion);
     }
 
-    const identifier = (dto.userId || dto.username || dto.email || '').toString().toLowerCase();
-    if (!identifier) throw new BadRequestException('Username is required');
-    this.assertPinRateLimit(identifier);
-
-    let user: UserDoc | null = null;
-    if (dto.userId && Types.ObjectId.isValid(dto.userId)) {
-      user = await this.userModel.findById(dto.userId).populate('role');
-    } else {
-      user = await this.userModel
-        .findOne({ $or: [{ username: identifier }, { email: identifier }] })
-        .populate('role');
-    }
-    if (!user || user.is_active === false) throw new UnauthorizedException('Invalid PIN');
-
-    const hub = await this.getHubForUser(user, String(registered.hub));
-
-    const role = user.role as RoleDoc | undefined;
-    const mapped = this.toStaff(user, role?.name, String(hub._id));
-    if (!mapped) throw new UnauthorizedException('Invalid PIN');
-    if (!user.pin_hash) throw new UnauthorizedException('Till PIN is not set for this user');
-    const ok = await bcrypt.compare(pin, user.pin_hash);
-    if (!ok) throw new UnauthorizedException('Invalid PIN');
+    const { user, hub, mapped } = await this.checkStaffPin(dto, pin, String(registered.hub));
 
     if (!registered.credential_id) {
       registered.last_seen = new Date();
