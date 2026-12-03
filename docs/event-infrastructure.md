@@ -198,6 +198,42 @@ Subscriptions on revoked tills are skipped. Each notice is claimed once with
 pushes it twice, and notices older than one hour are not pushed. Push is best
 effort: a failure is logged as `pos_push_failed` and never fails the event.
 Subscriptions the push service reports as gone (404/410) are deleted.
+
+## Android POS app (crm-pos-mobile)
+
+The Android app is a native client, not a browser page, so three things differ
+from the web till:
+
+- **Live socket.** Upgrades to `/pos/live` are accepted from the browser
+  origins above, from `POS_LIVE_APP_ORIGINS` (default `salesos-pos://app`,
+  which the app sends), and from clients that send no `Origin` at all. A web
+  page always sends its origin, so this does not let other sites in; every
+  socket must still authenticate with a till PIN token for a registered,
+  unrevoked device (`isAllowedLiveOrigin` in `src/pos/live-gateway.ts`).
+- **Push.** The app has no service worker, so it uses Firebase Cloud Messaging
+  instead of Web Push. `src/events/fcm.ts` signs a service-account JWT and
+  sends through the FCM HTTP v1 API (no Firebase SDK). Set
+  `FCM_SERVICE_ACCOUNT` to the service-account JSON from the Firebase console
+  (raw or base64) on the API **and** the events worker. Web Push and FCM are
+  independent: either, both or neither may be configured.
+  - `GET /pos/push/key` adds `fcm: true` when Android push is on.
+  - `POST /pos/push/fcm/register` with `{ token }` (PIN session on an
+    enrolled till) binds the app's FCM token to that cashier, till and location
+    in `pos_push_devices` (unique per token; the last cashier to sign in owns
+    it). `POST /pos/push/fcm/unregister` with `{ token }` removes it.
+  - `sendNotice` sends each notice to both channels with the same audience,
+    revoked-till, claim-once and one-hour rules as browser push. Tokens FCM
+    reports as unregistered are deleted; other errors are logged as
+    `pos_push_failed` and the token is kept.
+- **Versions.** `GET /pos/app/android` returns `minVersionCode`,
+  `latestVersionCode` and `updateUrl` from `POS_ANDROID_*`. Raise the minimum
+  when an API change would break older builds.
+
+Passkeys need no code change: add the app's origin
+(`android:apk-key-hash:<base64url of the signing certificate SHA-256>`) to
+`POS_ORIGIN` alongside the web origin, and publish
+`/.well-known/assetlinks.json` on the `POS_RP_ID` domain.
+
 ## Run the processors in the POS API service
 
 On the POS service running `start:prod`, set `EVENT_REDIS_URL` and opt in to
