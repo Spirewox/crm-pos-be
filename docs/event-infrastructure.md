@@ -214,8 +214,17 @@ from the web till:
   instead of Web Push. `src/events/fcm.ts` signs a service-account JWT and
   sends through the FCM HTTP v1 API (no Firebase SDK). Set
   `FCM_SERVICE_ACCOUNT` to the service-account JSON from the Firebase console
-  (raw or base64). It is not yet wired into notice delivery; that will
-  sit beside the Web Push sender in `pos-push.ts`.
+  (raw or base64) on the API **and** the events worker. Web Push and FCM are
+  independent: either, both or neither may be configured.
+  - `GET /pos/push/key` adds `fcm: true` when Android push is on.
+  - `POST /pos/push/fcm/register` with `{ token }` (PIN session on an
+    enrolled till) binds the app's FCM token to that cashier, till and location
+    in `pos_push_devices` (unique per token; the last cashier to sign in owns
+    it). `POST /pos/push/fcm/unregister` with `{ token }` removes it.
+  - `sendNotice` sends each notice to both channels with the same audience,
+    revoked-till, claim-once and one-hour rules as browser push. Tokens FCM
+    reports as unregistered are deleted; other errors are logged as
+    `pos_push_failed` and the token is kept.
 - **Versions.** `GET /pos/app/android` returns `minVersionCode`,
   `latestVersionCode` and `updateUrl` from `POS_ANDROID_*`. Raise the minimum
   when an API change would break older builds.

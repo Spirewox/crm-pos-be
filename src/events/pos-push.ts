@@ -2,9 +2,19 @@ import webpush, { type PushSubscription, type RequestOptions } from 'web-push';
 import { Types, type mongo } from 'mongoose';
 import type { LiveNotice, NoticeAudience } from './live-notices';
 import { eventLog } from './event-jobs';
+import {
+  createFcmSender,
+  fcmConfig,
+  isDeadTokenError,
+  type FcmMessage,
+  type FcmSender,
+} from './fcm';
 
 /** Browser push subscriptions, one per browser (endpoint), bound to a POS user and till. */
 export const POS_PUSH_SUBSCRIPTIONS = 'pos_push_subscriptions';
+
+/** Android POS app installs (Firebase registration tokens), one per token, bound to a POS user and till. */
+export const POS_PUSH_DEVICES = 'pos_push_devices';
 
 /**
  * Push services browsers actually use. The worker sends an HTTP request to the
@@ -85,9 +95,9 @@ export function noticeLink(notice: Pick<LiveNotice, 'kind' | 'reference'>) {
   return '/sell';
 }
 
-/** What the POS service worker receives. Small: push payloads are limited to ~4 KB. */
-export function pushPayload(notice: LiveNotice): string {
-  return JSON.stringify({
+/** What a notification shows and where it leads, shared by Web Push and FCM. */
+export function noticeContent(notice: LiveNotice) {
+  return {
     id: String(notice._id),
     kind: notice.kind,
     title: notice.title.slice(0, 120),
@@ -96,7 +106,25 @@ export function pushPayload(notice: LiveNotice): string {
     tag: notice.reference
       ? `${notice.kind}:${notice.reference}`.slice(0, 120)
       : String(notice._id),
-  });
+  };
+}
+
+/** What the POS service worker receives. Small: push payloads are limited to ~4 KB. */
+export function pushPayload(notice: LiveNotice): string {
+  return JSON.stringify(noticeContent(notice));
+}
+
+/** The same notice as an FCM message for the Android app; tapping it opens `data.url`. */
+export function fcmMessage(notice: LiveNotice): FcmMessage {
+  const { id, kind, title, body, url, tag } = noticeContent(notice);
+  return {
+    title,
+    body,
+    tag,
+    data: { id, kind, url },
+    ttlSeconds: pushMaxAgeMs / 1000,
+    highPriority: notice.kind !== 'personal',
+  };
 }
 
 /** Subscriptions that may receive a notice. Mirrors the till rules in live-gateway mayReceive. */
@@ -123,6 +151,15 @@ export type StoredSubscription = {
   role: 'cashier' | 'manager';
 };
 
+export type StoredDevice = {
+  _id: Types.ObjectId;
+  token: string;
+  userId: string;
+  hubId: string;
+  deviceId: string;
+  role: 'cashier' | 'manager';
+};
+
 export type PushActor = {
   sub: string;
   hubId: string;
@@ -136,6 +173,8 @@ export const pushMaxAgeMs = 60 * 60_000;
 export class PosPush {
   private readonly config: PushConfig | null;
   private send: Sender;
+  private readonly fcmEnabled: boolean;
+  private sendFcm: FcmSender;
 
   constructor(
     private readonly db: mongo.Db,
@@ -152,10 +191,26 @@ export class PosPush {
         ...options,
         vapidDetails: vapid!,
       });
+    const fcm = fcmConfig(env);
+    this.fcmEnabled = fcm !== null;
+    this.sendFcm = fcm
+      ? createFcmSender(fcm)
+      : () => Promise.reject(new Error('fcm_not_configured'));
   }
 
+  /** Any push channel is configured, so notices should be pushed. */
   get enabled() {
+    return this.webEnabled || this.fcmEnabled;
+  }
+
+  /** Browser push (VAPID) is configured. */
+  get webEnabled() {
     return this.config !== null;
+  }
+
+  /** Android push (FCM) is configured. */
+  get androidEnabled() {
+    return this.fcmEnabled;
   }
 
   get publicKey() {
@@ -167,8 +222,17 @@ export class PosPush {
     this.send = send;
   }
 
+  /** For tests. */
+  useFcmSender(send: FcmSender) {
+    this.sendFcm = send;
+  }
+
   private get subscriptions() {
     return this.db.collection<StoredSubscription>(POS_PUSH_SUBSCRIPTIONS);
+  }
+
+  private get devices() {
+    return this.db.collection<StoredDevice>(POS_PUSH_DEVICES);
   }
 
   async ensureIndexes() {
@@ -177,6 +241,10 @@ export class PosPush {
       this.subscriptions.createIndex({ userId: 1 }),
       this.subscriptions.createIndex({ hubId: 1, deviceId: 1 }),
       this.subscriptions.createIndex({ hubId: 1, role: 1 }),
+      this.devices.createIndex({ token: 1 }, { unique: true }),
+      this.devices.createIndex({ userId: 1 }),
+      this.devices.createIndex({ hubId: 1, deviceId: 1 }),
+      this.devices.createIndex({ hubId: 1, role: 1 }),
     ]);
   }
 
@@ -211,11 +279,38 @@ export class PosPush {
     await this.subscriptions.deleteOne({ endpoint, hubId: actor.hubId });
   }
 
+  /** Saves the Android app's FCM token for the signed-in cashier and till, like `subscribe`. */
+  async registerDevice(actor: PushActor, token: string) {
+    if (!actor.deviceId) throw new Error('push_till_required');
+    const now = new Date();
+    await this.devices.updateOne(
+      { token },
+      {
+        $set: {
+          userId: actor.sub,
+          hubId: actor.hubId,
+          deviceId: actor.deviceId,
+          role: actor.role,
+          platform: 'android',
+          updatedAt: now,
+        },
+        $setOnInsert: { createdAt: now },
+      },
+      { upsert: true },
+    );
+  }
+
+  async unregisterDevice(actor: PushActor, token: string) {
+    await this.devices.deleteOne({ token, hubId: actor.hubId });
+  }
+
   /**
-   * Pushes a newly written notice to the browsers that may see it. Each notice is
+   * Pushes a newly written notice to the browsers (Web Push) and Android tills
+   * (FCM) that may see it. Each notice is
    * claimed once (`pushedAt`), so a redelivered or replayed event never pushes it
    * again. Best effort: the notice is already stored and on the live socket.
-   * Subscriptions the push service reports as gone (404/410) are removed.
+   * Subscriptions the push service reports as gone (404/410), and FCM tokens
+   * reported as unregistered, are removed.
    */
   async sendNotice(noticeId: string) {
     const result = { sent: 0, removed: 0, failed: 0, skipped: false };
@@ -239,15 +334,29 @@ export class PosPush {
       result.skipped = true;
       return result;
     }
-    const candidates = await this.subscriptions
-      .find(audienceFilter(notice.audience))
-      .limit(200)
-      .toArray();
-    const subs = await this.onActiveTills(candidates);
+    const filter = audienceFilter(notice.audience);
+    const none = <T>(): Promise<T[]> => Promise.resolve([]);
+    const [subs, devices] = await Promise.all([
+      this.webEnabled
+        ? this.subscriptions
+            .find(filter)
+            .limit(200)
+            .toArray()
+            .then((rows) => this.onActiveTills<StoredSubscription>(rows))
+        : none<StoredSubscription>(),
+      this.fcmEnabled
+        ? this.devices
+            .find(filter)
+            .limit(200)
+            .toArray()
+            .then((rows) => this.onActiveTills<StoredDevice>(rows))
+        : none<StoredDevice>(),
+    ]);
     const payload = pushPayload(notice);
+    const message = fcmMessage(notice);
     const urgency = notice.kind === 'personal' ? 'normal' : 'high';
-    await Promise.all(
-      subs.map(async (sub) => {
+    await Promise.all([
+      ...subs.map(async (sub) => {
         if (!isAllowedPushEndpoint(sub.endpoint)) {
           await this.subscriptions.deleteOne({ _id: sub._id });
           result.removed++;
@@ -272,14 +381,31 @@ export class PosPush {
           }
         }
       }),
-    );
+      ...devices.map(async (device) => {
+        try {
+          await this.sendFcm(device.token, message);
+          result.sent++;
+        } catch (error: unknown) {
+          if (isDeadTokenError(error)) {
+            await this.devices
+              .deleteOne({ _id: device._id, token: device.token })
+              .catch(() => undefined);
+            result.removed++;
+          } else {
+            result.failed++;
+          }
+        }
+      }),
+    ]);
     if (result.failed)
       eventLog('warn', 'pos_push_failed', { count: result.failed });
     return result;
   }
 
-  /** Drops subscriptions on tills that have been revoked. */
-  private async onActiveTills(subs: StoredSubscription[]) {
+  /** Drops subscriptions and app installs on tills that have been revoked. */
+  private async onActiveTills<T extends { hubId: string; deviceId: string }>(
+    subs: T[],
+  ) {
     if (!subs.length) return subs;
     const tills = subs
       .filter((sub) => Types.ObjectId.isValid(sub.hubId))

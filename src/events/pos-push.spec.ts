@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { Types } from 'mongoose';
 import webpush from 'web-push';
 import {
@@ -6,7 +7,10 @@ import {
   PosPush,
   pushConfig,
   pushPayload,
+  fcmMessage,
+  POS_PUSH_DEVICES,
 } from './pos-push';
+import type { FcmMessage } from './fcm';
 import { processEvent } from './event-jobs';
 import { liveNoticeEvent } from './live-notices';
 
@@ -343,6 +347,218 @@ describe('PosPush.sendNotice', () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ userId: 'cashier-z', deviceId: 'till-1' });
+  });
+});
+
+describe('PosPush to the Android app (FCM)', () => {
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    .privateKey.export({ type: 'pkcs8', format: 'pem' })
+    .toString();
+  const fcmEnv = {
+    FCM_SERVICE_ACCOUNT: JSON.stringify({
+      project_id: 'salesos-pos-test',
+      client_email: 'push@salesos-pos-test.iam.gserviceaccount.com',
+      private_key: pem,
+    }),
+  };
+  const vapid = webpush.generateVAPIDKeys();
+  const webEnv = {
+    VAPID_PUBLIC_KEY: vapid.publicKey,
+    VAPID_PRIVATE_KEY: vapid.privateKey,
+    VAPID_SUBJECT: 'mailto:ops@example.com',
+  };
+  const hub = new Types.ObjectId();
+  const hubId = String(hub);
+  let data: Record<string, Row[]>;
+  let sent: { token: string; message: FcmMessage }[];
+  let web: string[];
+  let failWith: Record<string, { status: number; fcmCode?: string }>;
+
+  const service = (environment: NodeJS.ProcessEnv = fcmEnv) => {
+    const push = new PosPush(fakeDb(data), environment);
+    push.useFcmSender((token, message) => {
+      if (failWith[token])
+        return Promise.reject(
+          Object.assign(new Error('fcm_send_failed'), failWith[token]),
+        );
+      sent.push({ token, message });
+      return Promise.resolve();
+    });
+    push.useSender((sub) => {
+      web.push(sub.endpoint);
+      return Promise.resolve();
+    });
+    return push;
+  };
+  const device = (token: string, extra: Row) => ({
+    _id: new Types.ObjectId(),
+    token,
+    hubId,
+    ...extra,
+  });
+  const notice = (extra: Row) => {
+    const row = {
+      _id: new Types.ObjectId(),
+      sourceKey: String(Math.random()),
+      title: 'Payment confirmed',
+      createdAt: new Date(),
+      ...extra,
+    };
+    data.pos_live_notices.push(row);
+    return String(row._id);
+  };
+  const tillNotice = (tillId: string) =>
+    notice({
+      kind: 'payment-confirmed',
+      reference: 'R1',
+      audience: { kind: 'till', hubId, tillId },
+    });
+
+  beforeEach(() => {
+    sent = [];
+    web = [];
+    failWith = {};
+    data = {
+      pos_live_notices: [],
+      pos_devices: [
+        { hub, device_id: 'till-1' },
+        { hub, device_id: 'till-2' },
+        { hub, device_id: 'till-old', revoked: true },
+      ],
+      pos_push_subscriptions: [
+        {
+          _id: new Types.ObjectId(),
+          endpoint: 'https://fcm.googleapis.com/fcm/send/web-till-1',
+          keys: { p256dh: 'k', auth: 'a' },
+          hubId,
+          deviceId: 'till-1',
+          userId: 'cashier-a',
+          role: 'cashier',
+        },
+      ],
+      [POS_PUSH_DEVICES]: [
+        device('token-till-1', {
+          deviceId: 'till-1',
+          userId: 'cashier-a',
+          role: 'cashier',
+        }),
+        device('token-till-2', {
+          deviceId: 'till-2',
+          userId: 'manager-b',
+          role: 'manager',
+        }),
+        device('token-till-old', {
+          deviceId: 'till-old',
+          userId: 'manager-c',
+          role: 'manager',
+        }),
+      ],
+    };
+  });
+
+  it('turns on with FCM alone and pushes to that till once', async () => {
+    const push = service();
+    expect(push.enabled).toBe(true);
+    expect(push.webEnabled).toBe(false);
+    expect(push.androidEnabled).toBe(true);
+    const id = tillNotice('till-1');
+    expect(await push.sendNotice(id)).toMatchObject({ sent: 1 });
+    expect(await push.sendNotice(id)).toMatchObject({ skipped: true });
+    expect(sent.map((s) => s.token)).toEqual(['token-till-1']);
+    expect(web).toEqual([]);
+    expect(sent[0].message).toMatchObject({
+      title: 'Payment confirmed',
+      body: 'Ref R1',
+      tag: 'payment-confirmed:R1',
+      data: { id, kind: 'payment-confirmed', url: '/history/R1' },
+      ttlSeconds: 3600,
+      highPriority: true,
+    });
+  });
+
+  it('sends to browsers and Android tills together when both are configured', async () => {
+    const id = tillNotice('till-1');
+    expect(
+      await service({ ...webEnv, ...fcmEnv }).sendNotice(id),
+    ).toMatchObject({ sent: 2 });
+    expect(web).toEqual(['https://fcm.googleapis.com/fcm/send/web-till-1']);
+    expect(sent.map((s) => s.token)).toEqual(['token-till-1']);
+  });
+
+  it('leaves Android tills alone when only browser push is configured', async () => {
+    await service(webEnv).sendNotice(tillNotice('till-1'));
+    expect(sent).toEqual([]);
+    expect(web).toHaveLength(1);
+  });
+
+  it('reaches managers on active tills only', async () => {
+    const id = notice({
+      kind: 'payment-review',
+      audience: { kind: 'location-role', hubId, role: 'pos-admin' },
+    });
+    await service().sendNotice(id);
+    expect(sent.map((s) => s.token)).toEqual(['token-till-2']);
+  });
+
+  it('removes unregistered tokens and keeps tokens on other errors', async () => {
+    data[POS_PUSH_DEVICES].push(
+      device('token-till-1b', {
+        deviceId: 'till-1',
+        userId: 'cashier-a',
+        role: 'cashier',
+      }),
+    );
+    failWith['token-till-1'] = { status: 404, fcmCode: 'UNREGISTERED' };
+    failWith['token-till-1b'] = { status: 400, fcmCode: 'INVALID_ARGUMENT' };
+    expect(await service().sendNotice(tillNotice('till-1'))).toMatchObject({
+      sent: 0,
+      removed: 1,
+      failed: 1,
+    });
+    const left = data[POS_PUSH_DEVICES].map((row) => row.token);
+    expect(left).not.toContain('token-till-1');
+    expect(left).toContain('token-till-1b');
+  });
+
+  it('moves a token to the cashier who signed in last, and unregisters within the location', async () => {
+    const push = service();
+    await push.registerDevice(
+      { sub: 'cashier-z', hubId, deviceId: 'till-1', role: 'cashier' },
+      'token-till-1',
+    );
+    const rows = data[POS_PUSH_DEVICES].filter(
+      (row) => row.token === 'token-till-1',
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ userId: 'cashier-z', platform: 'android' });
+
+    await push.unregisterDevice(
+      { sub: 'x', hubId: String(new Types.ObjectId()), role: 'cashier' },
+      'token-till-1',
+    );
+    expect(data[POS_PUSH_DEVICES].some((r) => r.token === 'token-till-1')).toBe(
+      true,
+    );
+    await push.unregisterDevice(
+      { sub: 'x', hubId, role: 'cashier' },
+      'token-till-1',
+    );
+    expect(data[POS_PUSH_DEVICES].some((r) => r.token === 'token-till-1')).toBe(
+      false,
+    );
+  });
+
+  it('sends personal notices at normal priority', () => {
+    expect(
+      fcmMessage({
+        _id: new Types.ObjectId(),
+        createdAt: new Date(),
+        sourceKey: 's',
+        kind: 'personal',
+        title: 'Hello',
+        audience: { kind: 'user', userId: 'u' },
+      }).highPriority,
+    ).toBe(false);
   });
 });
 
