@@ -94,6 +94,35 @@ const publicNotice = (notice: LiveNotice) => ({
   createdAt: notice.createdAt,
 });
 
+/** The origin the Android POS app sends on the live socket (its URL scheme). */
+export const DEFAULT_APP_ORIGINS = 'salesos-pos://app';
+
+const originSet = (value: string) =>
+  new Set(
+    value
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean),
+  );
+
+/**
+ * Which WebSocket upgrades may proceed to authentication.
+ *
+ * Browsers always send an Origin, so a page on another site can't open the
+ * socket from a cashier's browser. Native clients are not browsers: the Android
+ * POS sends a fixed app origin, and a client that sends none at all cannot be a
+ * web page. Every connection must still authenticate with a till PIN token for
+ * a registered, unrevoked device (or a CRM ticket) before it receives anything.
+ */
+export function isAllowedLiveOrigin(
+  origin: string | undefined,
+  browserOrigins: ReadonlySet<string>,
+  appOrigins: ReadonlySet<string>,
+) {
+  if (origin === undefined || origin === '') return true;
+  return browserOrigins.has(origin) || appOrigins.has(origin);
+}
+
 export async function attachPosLive(
   server: Server,
   db: Connection,
@@ -134,6 +163,9 @@ export async function attachPosLive(
     ]
       .map((origin) => origin.trim())
       .filter(Boolean),
+  );
+  const appOrigins = originSet(
+    process.env.POS_LIVE_APP_ORIGINS ?? DEFAULT_APP_ORIGINS,
   );
   const sockets = new Map<WebSocket, Viewer>();
   const wss = new WebSocketServer({
@@ -394,7 +426,7 @@ export async function attachPosLive(
   server.on('upgrade', (request, socket, head) => {
     if (
       request.url !== '/pos/live' ||
-      !origins.has(String(request.headers.origin))
+      !isAllowedLiveOrigin(request.headers.origin, origins, appOrigins)
     )
       return socket.destroy();
     wss.handleUpgrade(request, socket, head, (client) =>

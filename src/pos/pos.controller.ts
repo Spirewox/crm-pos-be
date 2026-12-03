@@ -8,6 +8,7 @@ import { PosService } from './pos.service';
 import { PosPasskeyService } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
 import { CheckoutService } from './checkout.service';
+import { androidAppVersion } from './app-version';
 
 @Controller('pos')
 export class PosController {
@@ -18,6 +19,12 @@ export class PosController {
     private readonly checkouts: CheckoutService,
     @Inject('PSP_AUDIT') private readonly audit: PspAuditService,
   ) {}
+
+  /** Minimum and latest Android POS builds; no auth, the app checks it before sign-in. */
+  @Get('app/android')
+  androidApp() {
+    return androidAppVersion();
+  }
 
   @Get('locations')
   listLocations(@Query('deviceId') deviceId?: string) {
