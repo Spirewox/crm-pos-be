@@ -8,10 +8,15 @@ for production and non-production. Use persistent Redis with `noeviction`.
 Restrict access to Redis and use `rediss://` with managed credentials where
 available.
 
-Build with `pnpm build`, then run these as separate processes:
+The events relay and worker, and the payment relay and worker, run inside the
+POS API service. Do not deploy them as separate services. See
+[Run the processors in the POS API service](#run-the-processors-in-the-pos-api-service).
 
-- `pnpm events:relay` polls MongoDB for due events and dispatches them to BullMQ.
-- `pnpm events:worker` consumes the queue and records the diagnostic result.
+Build with `pnpm build`. These commands remain for operators:
+
+- `pnpm events:relay` and `pnpm events:worker` run the same processors as
+  standalone processes. Use them only as a temporary fallback while embedded
+  mode is turned off. Never run them alongside the embedded processors.
 - `pnpm events:smoke <hub-id>` saves a diagnostic for an existing hub or RSP. Check
   for `event_persisted`, `event_dispatched`, and `event_completed` using the
   correlation ID in the first log line.
@@ -65,19 +70,21 @@ The provider transaction and checkout guards still govern financial changes.
 
 The API defaults to `POS_PAYMENT_RECONCILIATION_MODE=legacy`. To cut over:
 
-1. Deploy the new code to every API replica with the default mode. Prepare
-   separate `pnpm payments:relay` and `pnpm payments:worker` services with the
-   same MongoDB and provider configuration as the API, plus `EVENT_REDIS_URL`.
-2. Move every API replica to `POS_PAYMENT_RECONCILIATION_MODE=bullmq` and confirm
-   old replicas have drained before starting the relay and worker in BullMQ mode.
+1. Deploy the new code to every API replica with the default mode, with
+   `EVENT_REDIS_URL` and `POS_EMBED_PAYMENTS=true` set. The payment relay and
+   worker run inside the API and start only in BullMQ mode.
+2. Move every API replica to `POS_PAYMENT_RECONCILIATION_MODE=bullmq`. Confirm
+   legacy replicas have drained before BullMQ replicas take traffic, so that the
+   two modes never reconcile at the same time.
    Webhooks remain durable during the gap. In BullMQ mode, the checkout refresh
    endpoint reads current state while the worker owns provider status checks.
 3. Check an accepted webhook audit record's exchange ID against the worker
    correlation ID. Check due work and provider audit rows before scaling workers.
    The same status reconciliation also recovers queued attempts abandoned before
    their synchronous initial dispatch began.
-4. To roll back, stop the payment worker and relay before restoring API replicas
-   to `legacy`. Existing Mongo leases expire naturally. Keep
+4. To roll back, restore API replicas to `legacy`. This also stops the
+   embedded payment relay and worker. Drain BullMQ replicas before legacy
+   replicas take traffic. Existing Mongo leases expire naturally. Keep
    `POS_PAYMENT_WORKER_ENABLED=true` on whichever reconciliation path is active.
 
 Existing checkout settlement, provider credentials, legacy Squad transfers,
@@ -86,7 +93,8 @@ and explicit manual payment confirmation continue through their existing handler
 ## Outbound provider requests
 
 Deploy the Phase 6 API and PWA with `POS_PAYMENT_DISPATCH_MODE=inline`.
-Once the BullMQ payment relay and worker are running, set
+Once the embedded BullMQ payment relay and worker are running (check
+`GET /health/background-jobs`), set
 `POS_PAYMENT_DISPATCH_MODE=bullmq` on all POS API replicas while retaining
 `POS_PAYMENT_RECONCILIATION_MODE=bullmq`. The dispatch flag only takes effect
 in BullMQ reconciliation mode. The API returns the persisted attempt and
@@ -116,11 +124,12 @@ Use the separate reconciliation rollback procedure above only if changing
 ## Live tills and notifications
 
 After deploying the CRM ticket route and the POS gateway, enable
-`POS_LIVE_ENABLED=true` on POS API and payment worker processes. Configure
+`POS_LIVE_ENABLED=true` on the POS API service. Configure
 `POS_LIVE_CRM_ORIGINS` and `POS_FE_ORIGIN` with exact browser origins. Point the
 CRM API's `POS_LIVE_URL` at `wss://<pos-api>/pos/live` and enable
 `NEXT_PUBLIC_POS_LIVE_ENABLED=true` for the till frontend build.
-Run the event relay and worker so notifications publish across API replicas.
+Turn on the embedded event processors (`POS_EMBED_EVENTS=true`) so
+notifications publish across API replicas.
 All participating processes must use the same CRM/POS MongoDB and event Redis
 for their environment.
 
@@ -160,7 +169,7 @@ Tills that opt in also get each new live notice as a system notification,
 including when the POS app is closed. This is standard Web Push with VAPID
 (`web-push`), no Firebase.
 
-Configure the API **and** the events worker with:
+Configure the POS API service, which also runs the events worker, with:
 
 | Variable | Meaning |
 | --- | --- |
@@ -189,7 +198,7 @@ custom port: `fcm.googleapis.com`, `push.services.mozilla.com`,
 `notify.windows.com`, `push.apple.com` and their subdomains. This keeps the
 worker from sending requests to arbitrary or internal URLs.
 
-The events worker pushes after it publishes a `notification.ready.v1` notice
+The embedded events worker pushes after it publishes a `notification.ready.v1` notice
 to the live channel. Recipients follow the live socket rules for tills:
 `till` notices go to that till, `location-role` notices to manager sessions on
 tills at that location, `personal` notices to the user's subscriptions.
@@ -214,7 +223,7 @@ from the web till:
   instead of Web Push. `src/events/fcm.ts` signs a service-account JWT and
   sends through the FCM HTTP v1 API (no Firebase SDK). Set
   `FCM_SERVICE_ACCOUNT` to the service-account JSON from the Firebase console
-  (raw or base64) on the API **and** the events worker. Web Push and FCM are
+  (raw or base64) on the POS API service. Web Push and FCM are
   independent: either, both or neither may be configured.
   - `GET /pos/push/key` adds `fcm: true` when Android push is on.
   - `POST /pos/push/fcm/register` with `{ token }` (PIN session on an
@@ -236,11 +245,17 @@ Passkeys need no code change: add the app's origin
 
 ## Run the processors in the POS API service
 
-On the POS service running `start:prod`, set `EVENT_REDIS_URL` and opt in to
-`POS_EMBED_EVENTS=true` for the events relay and worker. To embed the payment
-relay and worker, set `POS_EMBED_PAYMENTS=true` and use the existing
-`POS_PAYMENT_RECONCILIATION_MODE=bullmq` configuration. The existing payment
-worker disable flag still applies.
+The POS service that runs `start:prod` is the only service. It runs the API
+and all background processors. On it, set:
+
+- `EVENT_REDIS_URL`.
+- `POS_EMBED_EVENTS=true` for the events relay and worker.
+- `POS_EMBED_PAYMENTS=true` for the payment relay and worker. These run only
+  with `POS_PAYMENT_RECONCILIATION_MODE=bullmq`, and
+  `POS_PAYMENT_WORKER_ENABLED=false` still turns them off.
+
+Every API replica runs its own copy. The queues, job IDs and Mongo leases make
+that safe.
 
 The processors share the API's Mongo connection and keep their current queue
 names, job IDs and retry behaviour. `GET /health/background-jobs` shows processor
