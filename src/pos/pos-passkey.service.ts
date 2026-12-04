@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ClientSession, Model, Types } from 'mongoose';
@@ -182,11 +183,19 @@ export class PosPasskeyService {
     return String(row.challenge);
   }
 
-  async registrationOptions(deviceId: string, code: string) {
-    const id = deviceId.trim();
-    if (!id) throw new BadRequestException('deviceId is required');
+  /**
+   * Starts registration. With `issueId`, the backend chooses the till's id: a till that is
+   * already on record (re-registering after a revoke) keeps its id so its history stays linked;
+   * any other till gets a new one. The till must use the returned `deviceId` from here on.
+   * Without `issueId` (older app versions) the till's own id is used, as before.
+   */
+  async registrationOptions(deviceId: string, code: string, issueId = false) {
+    const requested = deviceId.trim();
+    if (!requested && !issueId) throw new BadRequestException('deviceId is required');
     const row = await this.liveCode(code);
-    const existing = await this.deviceModel.findOne({ device_id: id }).lean();
+    const known = requested ? await this.deviceModel.findOne({ device_id: requested }).lean() : null;
+    const id = known || !issueId ? requested : await this.newDeviceId();
+    const existing = known;
     if (existing && !existing.revoked && String(existing.hub) !== String(row.hub)) {
       throw new ForbiddenException('This till is already registered to another location');
     }
@@ -207,7 +216,17 @@ export class PosPasskeyService {
       timeout: 60000,
     });
     await this.saveChallenge(id, 'registration', options.challenge);
-    return { options };
+    return { options, deviceId: id };
+  }
+
+  /** A new till id: 8 random letters and digits, no prefix, never one already on record. */
+  private async newDeviceId() {
+    const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const id = Array.from(randomBytes(8), (byte) => alphabet[byte % alphabet.length]).join('');
+      if (!(await this.deviceModel.exists({ device_id: id }))) return id;
+    }
+    throw new ServiceUnavailableException('Could not choose a till id. Try again.');
   }
 
   async enroll(input: {

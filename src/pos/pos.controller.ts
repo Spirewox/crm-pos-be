@@ -94,8 +94,8 @@ export class PosController {
   }
 
   @Post('devices/register/options')
-  registrationOptions(@Body() body: { deviceId?: string; code?: string }) {
-    return this.passkeys.registrationOptions(String(body.deviceId || ''), String(body.code || ''));
+  registrationOptions(@Body() body: { deviceId?: string; code?: string; issueId?: boolean }) {
+    return this.passkeys.registrationOptions(String(body.deviceId || ''), String(body.code || ''), body.issueId === true);
   }
 
   @Post('devices/enroll')
