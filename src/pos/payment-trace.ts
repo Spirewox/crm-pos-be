@@ -26,16 +26,8 @@ const on = (name: string) => process.env[name] === 'true';
 
 /** Which payment switches are on. Values of secrets are never read out, only whether they are set. */
 export function paymentReadiness() {
-  const squadKey = process.env.SQUAD_SECRET_KEY || '';
   return {
     reservations_enabled: on('POS_PAYMENT_RESERVATIONS_ENABLED'),
-    squad: {
-      enabled: on('SQUAD_ENABLED'),
-      dva_approved: on('SQUAD_DVA_APPROVED'),
-      contract_verified: on('SQUAD_CONTRACT_VERIFIED'),
-      secret_key_set: Boolean(squadKey),
-      mode: !squadKey ? 'none' : squadKey.startsWith('sandbox_') ? 'sandbox' : 'live',
-    },
     moniepoint_enabled: on('MONIEPOINT_ENABLED'),
   };
 }

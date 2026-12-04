@@ -1,6 +1,6 @@
 # Customer checkout activation
 
-Customer checkout is the standard flow on every till. Moniepoint and Squad remain individually disabled until configured. No live keys, subscriptions or terminal calls are created by installation.
+Customer checkout is the standard flow on every till. Moniepoint remains disabled until configured. No live keys, subscriptions or terminal calls are created by installation.
 
 ## Configure the backend
 
@@ -59,7 +59,7 @@ Enable ERP Integration in the Moniepoint account. Configure each profile's subsc
 
 Subscribe to POS purchases (card) and POS transfers, and store the subscription secret in the matching variable. Signature verification uses HMAC-SHA256 over `webhookId__timestamp__rawBody`, encoded as Base64. Webhook routes remain operational when new Moniepoint requests are disabled.
 
-For Squad use its existing key, approval and contract flags plus `SQUAD_ENABLED=true`. Its existing `/pos/webhooks/squad` route serves legacy and new payments. `SQUAD_API_BASE_URL` optionally overrides the existing sandbox/live selection for local HTTP tests. Fees are recorded separately from sale and credit principal.
+Squad was removed on 2026-12-04 and is no longer offered; `/pos/webhooks/squad` no longer exists.
 
 ## Check and activate
 

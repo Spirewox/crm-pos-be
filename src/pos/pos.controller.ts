@@ -156,15 +156,6 @@ export class PosController {
     return this.posService.createCustomer(user, body);
   }
 
-  @Post('webhooks/squad')
-  async squadWebhook(@Req() req: RawBodyRequest<Request>) {
-    const raw = req.rawBody?.toString('utf8') || '';
-    return this.audit.webhook('squad', 'squad', req.rawBody || raw, req.headers, async trace => {
-      if (await this.checkouts.receiveSquad(raw, req.headers, trace)) return { received: true };
-      return this.transfers.handleWebhook(raw, req.headers, 'squad', trace);
-    });
-  }
-
   @UseGuards(PosJwtGuard)
   @Get('payments/options')
   paymentOptions(@PosUser() user: PosJwtPayload) { return this.transfers.options(user); }

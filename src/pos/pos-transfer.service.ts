@@ -1,13 +1,11 @@
-import { BadRequestException, ConflictException, ForbiddenException, HttpException, Inject, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import type { PspAuditService } from './psp-audit.service';
-import type { WebhookTrace } from './psp-audit';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { PosJwtPayload } from './pos-auth';
 import { PosService } from './pos.service';
 import { paymentLogText } from './payment-log';
-import { SquadClient } from './squad.client';
-import { PaymentEvidence, PaymentProvider, PaymentProviderId, ProviderFailure, TRANSFER_NEEDS_REVIEW, TRANSFER_STAFF_EMAIL_REQUIRED } from './payment-provider';
+import { TRANSFER_STAFF_EMAIL_REQUIRED } from './payment-provider';
 
 const UNRESOLVED = ['initializing', 'awaiting', 'expired', 'review'];
 
@@ -23,24 +21,11 @@ export class PosTransferService {
     @Inject('PSP_AUDIT') private readonly audit?: PspAuditService,
   ) {}
 
-  private provider(id: PaymentProviderId, row?: any): PaymentProvider {
-    if (!this.audit) throw new ServiceUnavailableException('Payment audit storage is unavailable');
-    const audit = this.audit.http({ provider_id: id, account_key: id, ...(row ? {
-      location_id: String(row.hub), device_id: row.device_id, cashier_id: String(row.cashier),
-      merchant_reference: row.client_sale_id, checkout_id: row.checkout_id, amount_kobo: row.cart_total_kobo,
-    } : {}) });
-    if (id === 'squad' && process.env.SQUAD_DVA_APPROVED === 'true' && process.env.SQUAD_CONTRACT_VERIFIED === 'true' && process.env.SQUAD_SECRET_KEY) return new SquadClient(process.env.SQUAD_SECRET_KEY, undefined, audit);
-    throw new ServiceUnavailableException('This payment provider is not available');
-  }
-
   async options(user: PosJwtPayload) {
     await this.scope(user, { hub: user.hubId, cashier: user.sub });
     const hub = await this.hubs.findById(user.hubId).lean();
-    const providers: Array<{ id: PaymentProviderId; name: string }> = [];
-    if (process.env.POS_PAYMENT_RESERVATIONS_ENABLED === 'true' && await this.rolloutReady()) {
-      if (process.env.SQUAD_DVA_APPROVED === 'true' && process.env.SQUAD_CONTRACT_VERIFIED === 'true' && process.env.SQUAD_SECRET_KEY) providers.push({ id: 'squad', name: 'Squad' });
-    }
-    return { providers, manualConfirmationEnabled: hub?.pos_manual_payment_confirmation === true };
+    // No transfer provider is active (Bachs and Squad were removed); old transfers finish by manual confirmation.
+    return { providers: [] as Array<{ id: string; name: string }>, manualConfirmationEnabled: hub?.pos_manual_payment_confirmation === true };
   }
 
   private async scope(user: PosJwtPayload, row: any) {
@@ -51,11 +36,6 @@ export class PosTransferService {
       || (String(actor.hub) !== user.hubId && !(user.role === 'manager' && String(hub.hub_manager) === user.sub))) {
       throw new ForbiddenException('Your account is not currently assigned to this location');
     }
-  }
-
-  private async rolloutReady() {
-    const marker = await this.transfers.db.collection('pos_payment_rollout').findOne({ _id: 'reservations-v1' as any });
-    return marker?.ready === true;
   }
 
   private async view(row: any, user?: PosJwtPayload) {
@@ -122,7 +102,6 @@ export class PosTransferService {
     const row = await this.transfers.findOne({ client_sale_id: clientSaleId });
     if (!row) throw new NotFoundException('Transfer not found');
     await this.scope(user, row);
-    if (refresh && UNRESOLVED.includes(row.status) && row.checkout_id && row.provider === 'squad') await this.applyEvidence(row.client_sale_id, await this.provider('squad', row).check(row.checkout_id, row.payable_kobo));
     return this.view(await this.transfers.findById(row._id), user);
   }
 
@@ -161,43 +140,5 @@ export class PosTransferService {
     row.confirmation_source = source; row.confirmed_by = actor; row.confirmed_at = new Date(); row.confirmed_amount_kobo = amount;
     if (eventId) row.event_ids.addToSet(eventId);
     await row.save();
-  }
-
-  private async applyEvidence(clientSaleId: string, evidence: PaymentEvidence) {
-    await this.pos.inventoryTransaction(async () => {
-      const row = await this.lock(clientSaleId);
-      if (row.event_ids?.includes(evidence.eventId) || row.status === 'paid') return;
-      const referenceMatches = evidence.reference === row.checkout_id || evidence.reference === row.client_sale_id;
-      const valid = referenceMatches && evidence.currency === row.currency && Number.isSafeInteger(evidence.amountKobo) && evidence.amountKobo! >= row.payable_kobo;
-      if (evidence.status === 'paid' && valid && UNRESOLVED.includes(row.status) && row.reservation_state === 'held' && row.checkout_id) {
-        await this.complete(row, 'provider', String(row.cashier), evidence.amountKobo!, evidence.eventId); return;
-      }
-      if (evidence.status === 'expired' && UNRESOLVED.includes(row.status)) row.status = 'expired';
-      if (evidence.status === 'paid' || evidence.status === 'review') {
-        row.reconciliation_reason = row.status === 'cancelled' ? 'Payment received after cancellation; stock was released' : 'Provider evidence needs amount, currency, reference or reservation reconciliation';
-        row.reconciliation_events.push({ ...evidence, receivedAt: new Date() });
-        if (row.status !== 'cancelled' && row.status !== 'initializing') row.status = 'review';
-      }
-      if (row.checkout_id && !evidence.eventId.startsWith('poll:') && evidence.status !== 'awaiting') row.event_ids.addToSet(evidence.eventId);
-      await row.save();
-    });
-  }
-
-  async handleWebhook(raw: string, headers: Record<string, string | string[] | undefined>, providerId: PaymentProviderId, trace?: WebhookTrace) {
-    let evidence: PaymentEvidence | null;
-    try { evidence = this.provider(providerId).webhook(raw, headers); }
-    catch { trace?.rejected('invalid_signature_or_payload'); throw new BadRequestException('Invalid payment webhook'); }
-    trace?.verified(evidence);
-    if (!evidence) return { received: true };
-    const row = await this.transfers.findOne({ $and: [{ provider: providerId }, { $or: [{ checkout_id: evidence.reference }, { client_sale_id: evidence.reference }] }] });
-    if (row) {
-      if (providerId === 'squad' && evidence.status === 'paid') {
-        // DVA v2 signs reference and amount but not status. Cross-check status.
-        const checked = await this.provider('squad', row).check(evidence.reference, row.payable_kobo);
-        if (checked.status !== 'paid') evidence = { ...evidence, status: 'review' };
-      }
-      await this.applyEvidence(row.client_sale_id, evidence);
-    }
-    return { received: true };
   }
 }

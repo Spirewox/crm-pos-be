@@ -46,14 +46,6 @@ describe('customer checkout and payment recovery', () => {
         'moniepoint-webhook-signature': signatureValid ? signature : 'bad' } });
     return response;
   }
-  async function squadWebhook(payment) {
-    requests.get(payment.reference).paid = true;
-    const body = { merchant_reference: payment.reference, transaction_reference: `squad-txn-${payment.reference}`,
-      amount_received: payment.payableKobo / 100, transaction_status: 'SUCCESS', currency: 'NGN' };
-    const signed = JSON.stringify({ transaction_reference: body.transaction_reference, amount_received: body.amount_received, merchant_reference: body.merchant_reference });
-    return fetch(base + '/pos/webhooks/squad', { method: 'POST', body: JSON.stringify(body),
-      headers: { 'Content-Type': 'application/json', 'x-squad-encrypted-body': crypto.createHmac('sha512', 'sandbox_test').update(signed).digest('hex') } });
-  }
 
   before(async () => {
     process.env.POS_PAYMENT_WORKER_ENABLED = 'false'; process.env.POS_PAYMENT_RESERVATIONS_ENABLED = 'true';
@@ -160,12 +152,11 @@ describe('customer checkout and payment recovery', () => {
   });
   it('always offers standard checkout and explains missing providers without activation gating', async () => {
     process.env.MONIEPOINT_TERMINALS_JSON = '{}';
-    process.env.SQUAD_ENABLED = 'false';
     try {
       const options = await api('/checkouts/options');
       assert.equal(options.data.enabled, true);
       assert.match(options.data.methods.find(method => method.id === 'moniepoint').reason, /No Moniepoint terminal/);
-      assert.equal(options.data.methods.find(method => method.id === 'squad').available, false);
+      assert.equal(options.data.methods.some(method => method.id === 'squad'), false);
       const row = await create('always-standard');
       assert.equal(row.status, 'awaiting'); assert.equal(row.receipt, null);
       assert.equal(await db.model('Sale').countDocuments(), 0);
@@ -173,7 +164,6 @@ describe('customer checkout and payment recovery', () => {
       assert.equal((await api('/sales', draft('blocked-direct'))).status, 409);
     } finally {
       process.env.MONIEPOINT_TERMINALS_JSON = JSON.stringify({ 'till-1': { hubId: String(hub), accountKey: 'lagos', terminalSerial: 'SERIAL-1' } });
-      process.env.SQUAD_ENABLED = 'true';
     }
   });
   it('shares read-only location receipts across tills without granting payment management', async () => {
@@ -424,18 +414,18 @@ describe('customer checkout and payment recovery', () => {
     assert.equal((await api('/payments/transfers', draft('old-transfer'))).status, 409);
     assert.equal((await manual(await create('manual-disabled'))).status, 201);
   });
-  it('uses Squad as an alternate PSP with separate customer charges and a signed webhook', async () => {
-    const row = await attempt(await create('squad'), 'squad-attempt', 'squad'); const payment = row.attempts[0];
-    assert.equal(payment.payableKobo, 20100);
-    const response = await squadWebhook(payment);
-    assert.equal(response.status, 201); await service.tick();
-    const completed = (await api(`/checkouts/${row.id}`)).data;
-    assert.equal(completed.status, 'completed'); assert.equal(completed.receipt.receiptPayment.feeKobo, 100);
-    assert.equal((await db.model('Sale').findOne()).amount, 200);
-    const audit = await db.collection('pos_psp_audit').find({ provider_id: 'squad' }).toArray();
-    assert.ok(audit.some(row => row.stage === 'request_intent' && row.location_id === String(hub)));
-    assert.ok(audit.some(row => row.stage === 'webhook_result' && row.verification_result === 'valid'));
-    assert.ok(!JSON.stringify(audit).includes('sandbox_test'));
+  it('no longer offers or accepts Squad, and leaves an old open Squad request to manual confirmation', async () => {
+    const row = await create('squad-removed');
+    const refused = await api(`/checkouts/${row.id}/payment-attempts`, { clientAttemptId: 'squad-attempt', provider: 'squad', method: 'transfer' });
+    assert.equal(refused.status, 400);
+    assert.equal((await fetch(base + '/pos/webhooks/squad', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } })).status, 404);
+    const attempts = db.model('PosPaymentAttempt');
+    const old = await attempts.create({ checkout: row.id, client_attempt_id: 'old-squad', merchant_reference: 'MP-old-squad', provider: 'squad',
+      method: 'transfer', account_key: 'squad', status: 'unknown', amount_kobo: row.dueKobo });
+    assert.equal(await service.poll(old, String(old._id)), 'checked');
+    const after = await attempts.findById(old._id);
+    assert.equal(after.status, 'failed'); assert.match(after.review_reason, /Squad is no longer supported/);
+    assert.equal((await manual(row)).status, 201);
   });
 
   it('persists one live till notice with a provider settlement and one scoped review notice', async () => {
@@ -664,17 +654,6 @@ describe('customer checkout and payment recovery', () => {
       assert.equal(await db.model('PosProviderTransaction').countDocuments(), 1);
       assert.equal((await db.model('Product').findById(product)).current_stock, 8);
 
-      const squad = await attempt(await create('queued-squad-race'), 'squad', 'squad');
-      const squadPayment = squad.attempts[0];
-      assert.equal((await squadWebhook(squadPayment)).status, 201);
-      const manualResult = manual(squad, { attemptId: squadPayment.id, amountKobo: squadPayment.payableKobo });
-      await relay.dispatch();
-      assert.equal((await manualResult).status, 201);
-      await waitFor(async () => (await inbox.findOne({ provider: 'squad' }))?.state === 'done');
-      assert.equal(await db.model('Sale').countDocuments(), 2);
-      assert.equal(await db.model('PosProviderTransaction').countDocuments(), 2);
-      assert.equal((await db.model('Product').findById(product)).current_stock, 6);
-
       const byStatus = await attempt(await create('queued-status-only'));
       const statusPayment = byStatus.attempts[0];
       requests.get(statusPayment.reference).paid = true;
@@ -687,7 +666,7 @@ describe('customer checkout and payment recovery', () => {
       assert.deepEqual(statusJob.data, { recordId: statusPayment.id });
       await waitFor(async () => (await db.model('PosCheckout').findById(byStatus.id)).status === 'completed');
       assert.ok(await db.collection('pos_psp_audit').findOne({ correlation_id: statusPayment.id, operation: 'status_lookup', stage: 'http_response' }));
-      assert.equal(await db.model('Sale').countDocuments(), 3);
+      assert.equal(await db.model('Sale').countDocuments(), 2);
       const trace = logs.map(line => JSON.parse(line)).filter(line => line.correlationId === event.correlation_id);
       assert.ok(trace.some(line => line.action === 'payment_webhook_persisted'));
       assert.ok(trace.some(line => line.action === 'payment_reconciliation_failed'));
@@ -726,21 +705,7 @@ describe('customer checkout and payment recovery', () => {
       assert.equal(pushCalls, priorPushes + 1);
       assert.equal(await db.model('PosTerminalLock').countDocuments(), 0);
 
-      process.env.POS_PAYMENT_DISPATCH_MODE = 'bullmq';
-      const pendingSquad = await create('outbound-queued-squad');
-      const priorSquadPushes = squadPushCalls;
-      const squadQueued = (await attempt(pendingSquad, 'queued-squad', 'squad')).attempts[0];
-      assert.equal(squadQueued.status, 'queued');
-      assert.equal(squadPushCalls, priorSquadPushes);
-      nextBehavior = 'lost-response';
-      await relay.dispatch();
-      await waitFor(async () => (await attempts.findById(squadQueued.id)).status === 'unknown');
-      await attempts.updateOne({ _id: squadQueued.id }, { $set: { next_check: new Date() } });
-      await relay.dispatch();
-      await waitFor(() => lookups.includes(squadQueued.reference));
-      assert.equal(squadPushCalls, priorSquadPushes + 1);
-      assert.equal((await db.model('PosCheckout').findById(pendingSquad.id)).reservation_state, 'held');
-      assert.equal(await db.model('Sale').countDocuments(), 4);
+      assert.equal(await db.model('Sale').countDocuments(), 3);
     } finally {
       inbox.updateOne = originalUpdate;
       if (worker) await worker.close();
@@ -843,43 +808,6 @@ describe('customer checkout and payment recovery', () => {
       await opening;
       MoniepointClient.prototype.open = originalOpen;
       MoniepointClient.prototype.check = originalCheck;
-    }
-  });
-
-  it('keeps verified Squad instructions from the original request after its lease expires', async () => {
-    const { SquadClient } = require('../dist/pos/squad.client');
-    const originalOpen = SquadClient.prototype.open;
-    let started, resume;
-    const began = new Promise(resolve => { started = resolve; });
-    const stalled = new Promise(resolve => { resume = resolve; });
-    const model = db.model('PosPaymentAttempt');
-    let opening;
-    try {
-      const row = await create('late-squad-instructions');
-      SquadClient.prototype.open = async function (...args) {
-        const instructions = await originalOpen.apply(this, args);
-        started(); await stalled;
-        return instructions;
-      };
-      opening = attempt(row, 'late-squad', 'squad');
-      await began;
-      const pending = await model.findOne({ checkout: row.id });
-      await model.updateOne({ _id: pending._id }, { $set: { lease_until: new Date(Date.now() - 1) } });
-      assert.equal(await service.poll(await model.findById(pending._id), String(pending._id)), 'checked');
-      const scheduled = (await model.findById(pending._id)).next_check;
-      resume();
-      const result = await opening;
-      assert.equal(result.attempts[0].status, 'pending');
-      assert.equal(result.attempts[0].payableKobo, 20100);
-      assert.equal(result.attempts[0].feeKobo, 100);
-      assert.equal((await model.findById(pending._id)).next_check.getTime(), scheduled.getTime());
-      assert.equal((await squadWebhook(result.attempts[0])).status, 201);
-      await service.tick();
-      assert.equal(await db.model('Sale').countDocuments(), 1);
-    } finally {
-      resume();
-      await opening;
-      SquadClient.prototype.open = originalOpen;
     }
   });
 

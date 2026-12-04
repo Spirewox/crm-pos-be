@@ -13,11 +13,11 @@ export class PaymentAuditFilter extends BaseExceptionFilter {
 
   async catch(error: any, host: ArgumentsHost) {
     const req = host.switchToHttp().getRequest();
-    const match = String(req.originalUrl || '').split('?')[0].match(/^\/pos\/webhooks\/(squad|moniepoint\/([^/]+))\/?$/);
+    const match = String(req.originalUrl || '').split('?')[0].match(/^\/pos\/webhooks\/(moniepoint\/([^/]+))\/?$/);
     const malformedJson = req.rawBody && req.body === undefined && error?.getStatus?.() === 400;
     if (match && (malformedJson || ['entity.parse.failed', 'entity.too.large'].includes(error?.type))) {
       try {
-        await this.audit.append({ provider_id: match[1].startsWith('moniepoint/') ? 'moniepoint' : match[1],
+        await this.audit.append({ provider_id: 'moniepoint',
           account_key: match[2] || match[1], exchange_id: randomUUID(), direction: 'inbound', operation: 'webhook',
           stage: 'webhook_result', method: 'POST', verification_result: 'not_verified', outcome: 'parser_rejected',
           http_status: error.status || 400, error_code: error.type || 'entity.parse.failed',

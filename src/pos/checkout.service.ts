@@ -6,7 +6,6 @@ import { PosService } from './pos.service';
 import { PosJwtPayload } from './pos-auth';
 import { bullmqReconciliationEnabled, checkoutConfiguration, queuedPaymentDispatchEnabled, settingMilliseconds } from './checkout-config';
 import { MoniepointClient, TerminalEvidence } from './moniepoint.client';
-import { SquadClient } from './squad.client';
 import { ProviderFailure } from './payment-provider';
 import type { PspAuditService } from './psp-audit.service';
 import type { WebhookTrace } from './psp-audit';
@@ -16,6 +15,7 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 
 const ACTIVE = ['queued', 'pending', 'unknown', 'review'];
+const SQUAD_REMOVED = 'Squad is no longer supported. If the customer paid, confirm the money manually.';
 const COMPLETED_PAGE = 100;
 const paymentLease = () => new Date(Date.now() + Math.max(90_000, settingMilliseconds('MONIEPOINT_HTTP_TIMEOUT_MS', 10_000) + 30_000));
 const activeLease = (owner: string) => ({ lease_owner: owner, lease_until: { $gt: new Date() } });
@@ -76,14 +76,11 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     await this.actor(user);
     const config = checkoutConfiguration(), mapping = config.terminals[user.deviceId || ''];
     const moniepoint = process.env.MONIEPOINT_ENABLED === 'true' && !config.errors.length && mapping?.hubId === user.hubId;
-    const squad = process.env.SQUAD_ENABLED === 'true' && process.env.SQUAD_DVA_APPROVED === 'true' && process.env.SQUAD_CONTRACT_VERIFIED === 'true' && Boolean(process.env.SQUAD_SECRET_KEY);
     const moniepointReason = !mapping || mapping.hubId !== user.hubId ? 'No Moniepoint terminal configured for this till.' :
       config.errors.length ? 'Moniepoint configuration needs attention.' : process.env.MONIEPOINT_ENABLED !== 'true' ? 'Moniepoint is currently disabled.' : null;
-    const squadReason = !process.env.SQUAD_SECRET_KEY || process.env.SQUAD_DVA_APPROVED !== 'true' || process.env.SQUAD_CONTRACT_VERIFIED !== 'true' ?
-      'Squad is not configured.' : process.env.SQUAD_ENABLED !== 'true' ? 'Squad is currently disabled.' : null;
     return { enabled: true, methods: [
       { id: 'moniepoint', name: 'Moniepoint', available: Boolean(moniepoint), reason: moniepointReason },
-      { id: 'squad', name: 'Squad', available: squad, reason: squadReason }, { id: 'manual', name: 'Confirm payment received', available: true, reason: null },
+      { id: 'manual', name: 'Confirm payment received', available: true, reason: null },
     ] };
   }
 
@@ -200,7 +197,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   async attempt(user: PosJwtPayload, id: string, input: any) {
     const checkout = await this.row(user, id);
     const provider = input.provider, method = input.method;
-    if (!['moniepoint', 'squad'].includes(provider) || !['card', 'transfer', 'any'].includes(method) || (provider === 'squad' && method !== 'transfer')) throw new BadRequestException('Choose a supported payment provider and method');
+    if (provider !== 'moniepoint' || !['card', 'transfer', 'any'].includes(method)) throw new BadRequestException('Choose a supported payment provider and method');
     const clientId = String(input.clientAttemptId || '').trim();
     if (!clientId || clientId.length > 150) throw new BadRequestException('clientAttemptId is required');
     const findPrevious = async () => {
@@ -222,12 +219,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       const attemptId = new Types.ObjectId();
       await this.model('PosPaymentAttempt').create([{
         _id: attemptId, checkout: row._id, client_attempt_id: clientId, merchant_reference: `MP-${attemptId}`,
-        provider, method, account_key: provider === 'moniepoint' ? mapping.accountKey : 'squad',
-        account_snapshot: provider === 'moniepoint' ? config.accounts[mapping.accountKey] : undefined,
-        terminal_serial: provider === 'moniepoint' ? mapping.terminalSerial : undefined,
+        provider, method, account_key: mapping.accountKey,
+        account_snapshot: config.accounts[mapping.accountKey],
+        terminal_serial: mapping.terminalSerial,
         dispatch_actor: user.sub, dispatch_role: user.role, dispatch_device: user.deviceId,
-        amount_kobo: row.due_kobo, payable_kobo: provider === 'moniepoint' ? row.due_kobo : undefined,
-        fee_kobo: provider === 'moniepoint' ? 0 : undefined, status: 'queued',
+        amount_kobo: row.due_kobo, payable_kobo: row.due_kobo,
+        fee_kobo: 0, status: 'queued',
         next_check: new Date(Date.now() + (bullmqReconciliationEnabled() && !queuedDispatch ? 15_000 : 0)),
       }]);
       return true;
@@ -273,17 +270,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           { $set: { provider_reference: providerReference } },
         );
       } else {
-        const row = await this.model('PosCheckout').findById(claimed.checkout);
-        const staff = await this.model('User').findById(row.cashier).lean();
-        const customer = await this.model('Customer').findById(row.customer).lean();
-        const email = customer?.customer_email || customer?.email || staff?.email;
-        const opened = await this.squad(await this.auditedAttempt(claimed, correlationId)).open({ clientSaleId: claimed.merchant_reference, amountKobo: claimed.amount_kobo, email });
-        const instructions = { instructions: opened, payable_kobo: opened.payableKobo, fee_kobo: opened.payableKobo - claimed.amount_kobo };
-        // This is verified evidence from the original request. It can fill missing
-        // fees after a lease expires without changing reconciliation state.
-        await this.model('PosPaymentAttempt').updateOne({
-          _id: claimed._id, status: { $in: ['pending', 'unknown', 'review'] }, payable_kobo: null, instructions: null,
-        }, { $set: instructions });
+        throw new ProviderFailure(SQUAD_REMOVED, true);
       }
     } catch (error) {
       const definite = error instanceof ProviderFailure && error.definite;
@@ -317,11 +304,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (!(error instanceof ForbiddenException)) throw error;
       return 'The till, staff or location assignment changed before this payment request was sent.';
     }
-    if (attempt.provider === 'squad') {
-      return process.env.SQUAD_ENABLED === 'true' && process.env.SQUAD_DVA_APPROVED === 'true' &&
-        process.env.SQUAD_CONTRACT_VERIFIED === 'true' && process.env.SQUAD_SECRET_KEY
-        ? null : 'Squad was disabled or its configuration changed before this payment request was sent.';
-    }
+    if (attempt.provider !== 'moniepoint') return SQUAD_REMOVED;
     const config = checkoutConfiguration();
     const mapping = config.terminals[deviceId];
     const account = mapping && config.accounts[mapping.accountKey];
@@ -335,9 +318,6 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return null;
   }
 
-  private squad(attempt?: any) { return new SquadClient(process.env.SQUAD_SECRET_KEY || '', process.env.SQUAD_API_BASE_URL || undefined,
-    attempt ? this.auditHttp(attempt) : this.audit.http({ provider_id: 'squad', account_key: 'squad' })); }
-
   async receiveMoniepoint(accountKey: string, raw: string, headers: Record<string, any>, trace?: WebhookTrace) {
     const config = checkoutConfiguration(), account = config.accounts[accountKey];
     if (!account) { trace?.rejected('unknown_account'); throw new BadRequestException('Unknown payment subscription'); }
@@ -347,17 +327,6 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     trace?.verified(evidence);
     if (evidence) await this.enqueue('moniepoint', accountKey, evidence, trace?.correlationId);
     return { received: true };
-  }
-
-  async receiveSquad(raw: string, headers: Record<string, any>, trace?: WebhookTrace): Promise<boolean> {
-    let event;
-    try { event = this.squad().webhook(raw, headers); } catch { trace?.rejected('invalid_signature'); throw new BadRequestException('Invalid payment webhook'); }
-    trace?.verified(event);
-    if (!event) return true;
-    if (!await this.model('PosPaymentAttempt').exists({ provider: 'squad', merchant_reference: event.reference }) &&
-      await this.model('PosTransfer').exists({ provider: 'squad', $or: [{ client_sale_id: event.reference }, { checkout_id: event.reference }] })) return false;
-    await this.enqueue('squad', 'squad', { ...event, transactionReference: event.eventId, status: event.status === 'paid' ? 'paid' : 'review', method: 'Transfer' }, trace?.correlationId);
-    return true;
   }
 
   private async enqueue(provider: string, account: string, evidence: any, correlationId?: string) {
@@ -391,10 +360,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       let event: any;
       if (claimed.provider === 'moniepoint') event = await new MoniepointClient(claimed.account_snapshot, checkoutConfiguration().baseUrl, this.auditHttp(await this.auditedAttempt(claimed, correlationId))).check(claimed.merchant_reference);
       else {
-        const checked = await this.squad(await this.auditedAttempt(claimed, correlationId)).check(claimed.merchant_reference);
-        event = { ...checked, status: checked.status === 'paid' ? 'paid' : checked.status === 'expired' ? 'review' : 'pending', method: 'Transfer' };
-        // A query result without a stable transaction ID cannot consume a payment twice.
-        if (event.status === 'paid' && !event.transactionReference) event.status = 'review';
+        // Squad was removed: stop checking a request left open and leave it to manual confirmation.
+        const result = await this.model('PosPaymentAttempt').updateOne({ _id: claimed._id, status: { $in: ACTIVE }, ...activeLease(owner) },
+          { $set: { status: 'failed', review_reason: SQUAD_REMOVED } });
+        return result.matchedCount ? 'checked' : 'stale';
       }
       const reason = await this.apply(claimed, event, owner);
       const resetFailures = () => this.model('PosPaymentAttempt').updateOne(
@@ -627,12 +596,6 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     if (!event) return 'empty';
     try {
       const attempt = await this.model('PosPaymentAttempt').findOne({ provider: event.provider, account_key: event.account_key, merchant_reference: event.evidence.reference });
-      if (attempt?.provider === 'squad' && event.evidence.status === 'paid') {
-        const checked = await this.squad(await this.auditedAttempt(attempt, correlationId)).check(attempt.merchant_reference);
-        if (checked.status !== 'paid') throw new Error('Await provider query confirmation');
-      }
-      // Do not consume early Squad evidence until the account-creation response confirms fees.
-      if (attempt && attempt.payable_kobo == null && attempt.status === 'pending') throw new Error('Await provider instructions');
       const reason = attempt ? await this.apply(attempt, event.evidence) : 'No matching payment reference';
       const state = reason ? 'review' : 'done';
       await this.atomic(async () => {
