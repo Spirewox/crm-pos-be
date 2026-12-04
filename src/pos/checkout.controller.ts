@@ -22,7 +22,9 @@ export class CheckoutController {
   reviews(@PosUser() user: PosJwtPayload) { return this.checkouts.reviews(user); }
 
   @Get('checkouts') @UseGuards(PosJwtGuard)
-  list(@PosUser() user: PosJwtPayload, @Query('before') before?: string) { return this.checkouts.list(user, before); }
+  list(@PosUser() user: PosJwtPayload, @Query('before') before?: string, @Query('completedSince') completedSince?: string) {
+    return completedSince ? this.checkouts.completedSince(user, completedSince) : this.checkouts.list(user, before);
+  }
 
   @Post('checkouts') @UseGuards(PosJwtGuard)
   create(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) { return this.checkouts.create(user, body); }

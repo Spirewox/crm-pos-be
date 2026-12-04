@@ -16,6 +16,7 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 
 const ACTIVE = ['queued', 'pending', 'unknown', 'review'];
+const COMPLETED_PAGE = 100;
 const paymentLease = () => new Date(Date.now() + Math.max(90_000, settingMilliseconds('MONIEPOINT_HTTP_TIMEOUT_MS', 10_000) + 30_000));
 const activeLease = (owner: string) => ({ lease_owner: owner, lease_until: { $gt: new Date() } });
 const money = (value: unknown) => {
@@ -177,6 +178,23 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     if (before && Types.ObjectId.isValid(before)) filter._id = { $lt: new Types.ObjectId(before) };
     const rows = await this.model('PosCheckout').find(filter).sort({ _id: -1 }).limit(50);
     return { data: await Promise.all(rows.map(row => this.view(row))), nextCursor: rows.length === 50 ? String(rows[49]._id) : null };
+  }
+
+  /**
+   * Receipts completed at or after `since` (oldest first), for a till catching up on payments
+   * that finished while it was closed or offline. Small and indexed; no payment-attempt detail.
+   * The till passes back the last `confirmedAt` it saw, so the cursor is the server's own clock.
+   */
+  async completedSince(user: PosJwtPayload, since: string) {
+    const from = new Date(since);
+    if (Number.isNaN(from.getTime())) throw new BadRequestException('completedSince must be an ISO date');
+    await this.actor(user);
+    const filter: any = { hub: user.hubId, status: 'completed', confirmed_at: { $gte: from },
+      ...(user.role === 'manager' ? {} : { cashier: user.sub }) };
+    const rows = await this.model('PosCheckout').find(filter).sort({ confirmed_at: 1, _id: 1 }).limit(COMPLETED_PAGE)
+      .select('client_sale_id kind status receipt confirmed_at').lean();
+    return { data: rows.map((row: any) => ({ id: String(row._id), clientSaleId: row.client_sale_id, kind: row.kind, status: row.status,
+      receipt: row.receipt || null, confirmedAt: row.confirmed_at })), hasMore: rows.length === COMPLETED_PAGE };
   }
 
   async attempt(user: PosJwtPayload, id: string, input: any) {

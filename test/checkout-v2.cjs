@@ -228,6 +228,27 @@ describe('customer checkout and payment recovery', () => {
     assert.deepEqual(resolved.data.data.map(row => row.status), ['cancelled']);
     const pending = await api('/transactions/page-0'); assert.equal(pending.data.receipt, null);
   });
+  it('returns only receipts completed since the till last caught up, for its own cashier', async () => {
+    const at = (minute) => new Date(Date.UTC(2026, 10, 5, 10, minute));
+    const otherCashier = new Types.ObjectId();
+    const base = { hub, device_id: 'till-1', customer, customer_name: 'Ada', kind: 'sale', mode: 'full_payment', total_kobo: 100, due_kobo: 100 };
+    await db.model('PosCheckout').insertMany([
+      { ...base, client_sale_id: 'since-old', cashier, status: 'completed', confirmed_at: at(0), receipt: { id: 'since-old' } },
+      { ...base, client_sale_id: 'since-new', cashier, status: 'completed', confirmed_at: at(10), receipt: { id: 'since-new' } },
+      { ...base, client_sale_id: 'since-newest', cashier, status: 'completed', confirmed_at: at(20), receipt: { id: 'since-newest' } },
+      { ...base, client_sale_id: 'since-waiting', cashier, status: 'awaiting' },
+      { ...base, client_sale_id: 'since-other-cashier', cashier: otherCashier, status: 'completed', confirmed_at: at(15), receipt: { id: 'x' } },
+    ]);
+    const page = await api('/checkouts?completedSince=' + at(10).toISOString());
+    assert.equal(page.status, 200, JSON.stringify(page.data));
+    assert.deepEqual(page.data.data.map(row => row.clientSaleId), ['since-new', 'since-newest']);
+    assert.equal(page.data.hasMore, false);
+    assert.equal(page.data.data[1].confirmedAt, at(20).toISOString());
+    assert.equal(page.data.data[0].attempts, undefined);
+    assert.equal((await api('/checkouts?completedSince=not-a-date')).status, 400);
+    const managerView = await api('/checkouts?completedSince=' + at(10).toISOString(), undefined, managerToken);
+    assert.equal(managerView.data.data.length, 3);
+  });
   it('records full and partial credit without treating debt as money received', async () => {
     const full = await create('full-credit', { paymentMode: 'full_credit', dueDate: '2099-01-01' }); assert.equal(full.status, 'completed');
     const partial = await create('partial-credit', { paymentMode: 'partial_credit', upfrontKobo: 8000, dueDate: '2099-01-01' });

@@ -16,6 +16,8 @@ export const PosCheckoutSchema = new Schema({
   manual: Schema.Types.Mixed, review_reason: String,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });
+// Tills catch up on payments completed while they were offline (GET /pos/checkouts?completedSince=).
+PosCheckoutSchema.index({ hub: 1, status: 1, confirmed_at: 1 });
 
 export const PosPaymentAttemptSchema = new Schema({
   checkout: { type: Schema.Types.ObjectId, ref: 'PosCheckout', required: true, index: true },
