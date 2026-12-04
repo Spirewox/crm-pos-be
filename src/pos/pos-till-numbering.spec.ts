@@ -4,32 +4,33 @@ jest.mock('@simplewebauthn/server/helpers', () => ({}));
 import { PosPasskeyService } from './pos-passkey.service';
 
 describe('location till numbering', () => {
-  function setup(labels: string[], counter = 0) {
+  /** `active` are the labels of the other, non-revoked tills at the location. */
+  function setup(active: string[]) {
     const service: any = Object.create(PosPasskeyService.prototype);
-    service.deviceModel = { find: jest.fn(() => ({ lean: async () => labels.map(label => ({ label })) })) };
-    service.sequenceModel = { findOneAndUpdate: jest.fn(async (_filter, pipeline) => {
-      counter = Math.max(counter, pipeline[0].$set.value.$add[0].$max[1]) + 1;
-      return { value: counter };
-    }) };
+    service.deviceModel = { find: jest.fn(() => ({ lean: async () => active.map(label => ({ label })) })) };
     return service;
   }
   it('starts at one for an empty location', async () => {
     expect(await setup([]).tillLabel('lagos', null)).toBe('Till 1');
   });
-  it('uses the highest number, including gaps and legacy duplicates', async () => {
-    const service = setup(['Till 1', 'Till 1', 'Till 7', 'Front desk']);
-    expect(await service.tillLabel('lagos', null)).toBe('Till 8');
-    expect(service.deviceModel.find).toHaveBeenCalledWith({ hub: 'lagos' });
+  it('takes the lowest free number, filling gaps', async () => {
+    expect(await setup(['Till 1', 'Till 3', 'Front desk']).tillLabel('lagos', null)).toBe('Till 2');
+    expect(await setup(['Till 1', 'Till 1', 'Till 2']).tillLabel('lagos', null)).toBe('Till 3');
   });
-  it('keeps a higher reserved sequence', async () => {
-    expect(await setup(['Till 2'], 9).tillLabel('lagos', null)).toBe('Till 10');
+  it('only counts active tills, so a revoked till frees its number', async () => {
+    const service = setup(['Till 2']);
+    expect(await service.tillLabel('lagos', null)).toBe('Till 1');
+    expect(service.deviceModel.find).toHaveBeenCalledWith({ hub: 'lagos', revoked: { $ne: true } }, null, { session: undefined });
   });
-  it('preserves the same device number when re-enrolled at its location', async () => {
-    const service = setup(['Till 3']);
-    expect(await service.tillLabel('lagos', { hub: 'lagos', label: 'Till 3' })).toBe('Till 3');
-    expect(service.sequenceModel.findOneAndUpdate).not.toHaveBeenCalled();
+  it('keeps the same number when the till re-registers at its location', async () => {
+    const service = setup(['Till 1']);
+    expect(await service.tillLabel('lagos', { hub: 'lagos', label: 'Till 3', device_id: 'a' })).toBe('Till 3');
+    expect(service.deviceModel.find).toHaveBeenCalledWith({ hub: 'lagos', revoked: { $ne: true }, device_id: { $ne: 'a' } }, null, { session: undefined });
   });
-  it('allocates a new number when moving a revoked device to another location', async () => {
-    expect(await setup(['Till 4']).tillLabel('lagos', { hub: 'abuja', label: 'Till 1' })).toBe('Till 5');
+  it('gives a new number when its old one was taken while it was revoked', async () => {
+    expect(await setup(['Till 1', 'Till 3']).tillLabel('lagos', { hub: 'lagos', label: 'Till 3', device_id: 'a' })).toBe('Till 2');
+  });
+  it('gives a new number when moving to another location', async () => {
+    expect(await setup(['Till 1']).tillLabel('lagos', { hub: 'abuja', label: 'Till 1', device_id: 'a' })).toBe('Till 2');
   });
 });

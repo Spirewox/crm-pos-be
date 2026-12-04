@@ -5,7 +5,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
+import { ClientSession, Model, Types } from 'mongoose';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -71,22 +71,31 @@ export class PosPasskeyService {
     @InjectModel('PosWebauthnChallenge') private readonly challengeModel: Model<any>,
   ) {}
 
-  private async tillLabel(hub: Types.ObjectId, existing: DeviceDoc | null) {
-    if (existing && String(existing.hub) === String(hub) && /^Till [1-9]\d*$/.test(existing.label || '')) {
-      return existing.label;
-    }
-    const devices = await this.deviceModel.find({ hub }).lean();
-    const highest = devices.reduce((max, device) => {
-      const match = /^Till ([1-9]\d*)$/.exec(device.label || '');
-      return match ? Math.max(max, Number(match[1])) : max;
-    }, 0);
-    // Reserve numbers atomically, including simultaneous enrollments at this hub.
-    const sequence = await this.sequenceModel.findOneAndUpdate(
-      { _id: hub },
-      [{ $set: { value: { $add: [{ $max: [{ $ifNull: ['$value', 0] }, highest] }, 1] } } }],
-      { upsert: true, returnDocument: 'after', updatePipeline: true },
-    );
-    return `Till ${sequence!.value}`;
+  /**
+   * The lowest "Till N" no active till at this location is using. Revoked tills free their
+   * number for the next registration; their own records keep the old label for history.
+   * A till re-registering at the same location keeps its number while nobody else holds it.
+   * Call inside the location's till lock (see enroll) so two registrations cannot take the same number.
+   */
+  private async tillLabel(hub: Types.ObjectId, existing: DeviceDoc | null, session?: ClientSession) {
+    const others = await this.deviceModel
+      .find({ hub, revoked: { $ne: true }, ...(existing ? { device_id: { $ne: existing.device_id } } : {}) }, null, { session })
+      .lean();
+    const taken = new Set(others.map((device) => /^Till ([1-9]d*)$/.exec(device.label || '')?.[1]).filter(Boolean).map(Number));
+    const kept = existing && String(existing.hub) === String(hub) ? /^Till ([1-9]d*)$/.exec(existing.label || '')?.[1] : undefined;
+    if (kept && !taken.has(Number(kept))) return existing!.label!;
+    let number = 1;
+    while (taken.has(number)) number++;
+    return `Till ${number}`;
+  }
+
+  /** Runs `work` in a transaction that holds this location's till lock, so numbering is race-free. */
+  private async withTillLock<T>(hub: Types.ObjectId, work: (session: ClientSession) => Promise<T>): Promise<T> {
+    return this.deviceModel.db.transaction(async (session) => {
+      // Touching the location's record makes concurrent registrations conflict; one retries.
+      await this.sequenceModel.findOneAndUpdate({ _id: hub }, { $inc: { value: 1 } }, { upsert: true, session });
+      return work(session);
+    });
   }
 
   private rpID() {
@@ -228,16 +237,18 @@ export class PosPasskeyService {
       throw new ForbiddenException('This till is already registered to another location');
     }
     const claimed = await this.claimCode(input.code);
-    const fields = {
-      hub: claimed.hub,
-      label: await this.tillLabel(claimed.hub, existing),
-      last_seen: now,
-      ...key,
-      revoked: false,
-    };
-    const doc = existing
-      ? await this.deviceModel.findOneAndUpdate({ device_id: id }, { $set: fields }, { returnDocument: 'after' })
-      : await this.deviceModel.create({ device_id: id, bound_at: now, ...fields });
+    const doc = await this.withTillLock(claimed.hub, async (session) => {
+      const fields = {
+        hub: claimed.hub,
+        label: await this.tillLabel(claimed.hub, existing, session),
+        last_seen: now,
+        ...key,
+        revoked: false,
+      };
+      return existing
+        ? this.deviceModel.findOneAndUpdate({ device_id: id }, { $set: fields }, { returnDocument: 'after', session })
+        : (await this.deviceModel.create([{ device_id: id, bound_at: now, ...fields }], { session }))[0];
+    });
     // Assertions started for the old credential cannot survive re-enrollment.
     await this.challengeModel.deleteMany({ device_id: id, kind: 'authentication' });
     return {

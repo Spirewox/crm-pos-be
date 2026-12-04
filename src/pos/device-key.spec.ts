@@ -125,10 +125,11 @@ describe('PosPasskeyService with an Android app till', () => {
       find: jest.fn(() => ({
         lean: () => Promise.resolve([...devices.values()]),
       })),
-      create: jest.fn((row: any) => {
-        devices.set(row.device_id, row);
-        return Promise.resolve(row);
+      create: jest.fn((rows: any[]) => {
+        for (const row of rows) devices.set(row.device_id, row);
+        return Promise.resolve(rows);
       }),
+      db: { transaction: (work: (session: unknown) => unknown) => work(undefined) },
       findOneAndUpdate: jest.fn((f: any, u: any) => {
         const row = Object.assign(devices.get(f.device_id), u.$set);
         return Promise.resolve(row);
