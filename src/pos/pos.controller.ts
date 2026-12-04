@@ -84,8 +84,10 @@ export class PosController {
     @Query('hubId') hubId?: string,
     @Query('storeId') storeId?: string,
     @Query('deviceId') deviceId?: string,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
   ) {
-    return this.posService.catalog(hubId || storeId || '', deviceId);
+    return this.posService.catalog(hubId || storeId || '', deviceId, limit, cursor);
   }
 
   @Get('devices/status')

@@ -6,11 +6,13 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  OnModuleDestroy,
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
 import { Model, Types } from 'mongoose';
+import Redis from 'ioredis';
 import * as bcrypt from 'bcryptjs';
 import type { PosJwtPayload } from './pos-auth';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
@@ -181,7 +183,21 @@ function isCartonUnit(unit?: string) {
 }
 
 @Injectable()
-export class PosService {
+export class PosService implements OnModuleDestroy {
+  private readonly catalogRedis = this.createCatalogRedis();
+
+  private createCatalogRedis() {
+    const url = process.env.EVENT_REDIS_URL;
+    if (!url) return undefined;
+    const redis = new Redis(url, { enableOfflineQueue: false, commandTimeout: 250, maxRetriesPerRequest: 0 });
+    redis.on('error', () => { /* Catalog reads fall back to MongoDB. */ });
+    return redis;
+  }
+
+  onModuleDestroy() {
+    this.catalogRedis?.disconnect();
+  }
+
   private pinAttempts = new Map<string, { count: number; resetAt: number }>();
 
   constructor(
@@ -525,17 +541,51 @@ export class PosService {
     return { staff: mapped, token, location: this.mapLocation(hub) };
   }
 
-  async catalog(hubId: string, deviceId?: string) {
+  async catalog(hubId: string, deviceId?: string, rawLimit?: string, cursor?: string) {
     if (!hubId) throw new BadRequestException('hubId is required');
     await this.assertDeviceHub(deviceId, hubId);
-    const products = await this.productModel
-      .find({ hub: oid(hubId, 'hubId'), is_active: { $ne: false } })
-      .sort({ name: 1 })
-      .lean();
+    const limit = rawLimit === undefined ? undefined : Number(rawLimit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+      throw new BadRequestException('Catalog limit must be an integer from 1 to 100');
+    }
+    const filter: Record<string, unknown> = { hub: oid(hubId, 'hubId'), is_active: { $ne: false } };
+    if (cursor !== undefined) {
+      try {
+        if (!limit || typeof cursor !== 'string' || cursor.length > 4096) throw new Error();
+        const [name, id] = JSON.parse(Buffer.from(cursor, 'base64url').toString());
+        if (typeof name !== 'string' || typeof id !== 'string' || !Types.ObjectId.isValid(id)) throw new Error();
+        filter.$or = [{ name: { $gt: name } }, { name, _id: { $gt: new Types.ObjectId(id) } }];
+      } catch {
+        throw new BadRequestException('Invalid catalog cursor');
+      }
+    }
+    const cache = limit && this.catalogRedis?.status === 'ready' ? this.catalogRedis : undefined;
+    const key = ['pos:catalog:v1', process.env.NODE_ENV === 'dev' ? 'dev' : 'prod', this.productModel.db.name, hubId, limit, cursor ?? 'first'].join(':');
+    try {
+      const hit = await cache?.get(key);
+      if (hit) return JSON.parse(hit) as { data: Array<Record<string, unknown>>; nextCursor?: string | null };
+    } catch { /* Read from MongoDB if Redis is unavailable. */ }
+
+    const query = this.productModel.find(filter).sort({ name: 1, _id: 1 });
+    if (limit) query.limit(limit + 1);
+    const products = await query.lean();
+    const hasMore = limit !== undefined && products.length > limit;
+    if (hasMore) products.pop();
+
+    const logs = products.length ? await this.stockLogModel
+      .find({ item: { $in: products.map(product => product._id) } })
+      .sort({ date: 1, createdAt: 1, _id: 1 }).lean() : [];
+    const logsByProduct = new Map<string, typeof logs>();
+    for (const log of logs) {
+      const id = String(log.item);
+      const rows = logsByProduct.get(id);
+      if (rows) rows.push(log);
+      else logsByProduct.set(id, [log]);
+    }
+
     const data: Array<Record<string, unknown>> = [];
     for (const p of products) {
-      const batches = await this.openBatches(p);
-      const prices = batches.map((b) => b.unitPrice).filter((n) => n > 0);
+      const batches = await this.openBatches(p, logsByProduct.get(String(p._id)) ?? []);
       data.push({
         id: String(p._id),
         sku: p.sku,
@@ -555,7 +605,15 @@ export class PosService {
         batches,
       });
     }
-    return { data };
+    if (!limit) return { data };
+    const last = products.at(-1);
+    const nextCursor = hasMore && last
+      ? Buffer.from(JSON.stringify([last.name, String(last._id)])).toString('base64url')
+      : null;
+    const result = { data, nextCursor };
+    // Checkout validates live stock independently of this short-lived view.
+    if (cache) void cache.set(key, JSON.stringify(result), 'EX', 5).catch(() => undefined);
+    return result;
   }
 
   async bindDevice(dto: { deviceId?: string; hubId?: string; storeId?: string; label?: string }) {
@@ -608,8 +666,8 @@ export class PosService {
     return device;
   }
 
-  private async computeRemainingBatches(productId: Types.ObjectId) {
-    const logs = await this.stockLogModel
+  private async computeRemainingBatches(productId: Types.ObjectId, stockLogs?: any[]) {
+    const logs = stockLogs ?? await this.stockLogModel
       .find({ item: productId })
       .sort({ date: 1, createdAt: 1, _id: 1 })
       .lean();
@@ -676,8 +734,8 @@ export class PosService {
     });
   }
 
-  private async openBatches(product: ProductDoc) {
-    const rows = await this.computeRemainingBatches(product._id);
+  private async openBatches(product: ProductDoc, stockLogs?: any[]) {
+    const rows = await this.computeRemainingBatches(product._id, stockLogs);
     const grouped = new Map<string, {
       batchNumber: string;
       quantityRemaining: number;
