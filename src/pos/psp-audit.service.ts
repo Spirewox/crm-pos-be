@@ -4,6 +4,7 @@ import { Connection, Types } from 'mongoose';
 import { randomUUID } from 'crypto';
 import { auditBody, AuditContext, AuditHttp, bodyHash, sanitizePspPayload, scrubText, WebhookTrace } from './psp-audit';
 import { checkoutConfiguration } from './checkout-config';
+import { paymentLog, safeMessage } from './payment-trace';
 
 @Injectable()
 export class PspAuditService {
@@ -36,8 +37,7 @@ export class PspAuditService {
         terminal_serial: attempt.terminal_serial, business_id: attempt.account_snapshot?.businessId,
         business_owner_id: attempt.account_snapshot?.businessOwnerId, amount_kobo: attempt.amount_kobo };
     }
-    const providerFilter = provider === 'bachs' ? { $or: [{ provider: 'bachs' }, { provider: { $exists: false } }] } : { provider };
-    const legacy = reference ? await this.db.db!.collection('pos_transfers').findOne({ $and: [providerFilter, { $or: [{ client_sale_id: reference }, { checkout_id: reference }] }] }) : null;
+    const legacy = reference ? await this.db.db!.collection('pos_transfers').findOne({ $and: [{ provider }, { $or: [{ client_sale_id: reference }, { checkout_id: reference }] }] }) : null;
     if (legacy) return { location_id: String(legacy.hub), device_id: legacy.device_id, cashier_id: String(legacy.cashier), merchant_reference: legacy.client_sale_id, amount_kobo: legacy.cart_total_kobo };
     if (provider === 'moniepoint') {
       const mapping = Object.values(checkoutConfiguration().terminals).find(item => item.accountKey === account && item.terminalSerial === evidence?.terminalSerial);
@@ -60,6 +60,9 @@ export class PspAuditService {
     let result: T;
     try { result = await work(trace); }
     catch (error) {
+      paymentLog('warn', 'pos_webhook_rejected', { provider, account_key: account, exchange_id, event_type: common.event_type,
+        verification_result, status: typeof error?.getStatus === 'function' ? error.getStatus() : 500,
+        message: safeMessage(error?.message), elapsed_ms: Date.now() - started });
       await this.append({ ...common, stage: 'webhook_result', verification_result, outcome: 'rejected',
         http_status: typeof error?.getStatus === 'function' ? error.getStatus() : 500, elapsed_ms: Date.now() - started,
         ...(verification_result === 'valid' ? await this.scoped(provider, account, evidence) : {}) });
@@ -70,6 +73,8 @@ export class PspAuditService {
         http_status: 201, elapsed_ms: Date.now() - started, ...(await this.scoped(provider, account, evidence)),
         provider_transaction_id: evidence?.transactionReference || evidence?.eventId });
     } catch { throw new ServiceUnavailableException('Payment audit storage unavailable; webhook not acknowledged'); }
+    paymentLog('info', 'pos_webhook', { provider, account_key: account, exchange_id, event_type: common.event_type, verification_result,
+      outcome: evidence ? 'accepted' : 'ignored', merchant_reference: evidence?.reference, status: evidence?.status, elapsed_ms: Date.now() - started });
     return result;
   }
 

@@ -19,6 +19,7 @@ import { PspAuditSchema } from './schemas/psp-audit';
 import { PaymentAuditController } from './payment-audit.controller';
 import { APP_FILTER } from '@nestjs/core';
 import { PaymentAuditFilter } from './payment-audit.filter';
+import { PaymentReadinessLog } from './payment-readiness';
 import { CreditRecordSchema, PosCheckoutSchema, PosPaymentAttemptSchema, PosProviderTransactionSchema, PosTerminalLockSchema, PosWebhookInboxSchema } from './schemas/checkout-models';
 import {
   CustomerSchema,
@@ -76,7 +77,7 @@ import {
   ],
   controllers: [PosController, CheckoutController, TransactionsController, PaymentAuditController, PushController],
   providers: [PosService, PosPasskeyService, PosTransferService, PosJwtGuard, CheckoutService, TransactionsService,
-    PspAuditService, { provide: 'PSP_AUDIT', useExisting: PspAuditService }, { provide: APP_FILTER, useClass: PaymentAuditFilter },
+    PspAuditService, { provide: 'PSP_AUDIT', useExisting: PspAuditService }, { provide: APP_FILTER, useClass: PaymentAuditFilter }, PaymentReadinessLog,
     { provide: POS_PUSH, inject: [getConnectionToken()], useFactory: async (db: Connection) => {
       const push = new PosPush(db.db!);
       if (push.enabled) await push.ensureIndexes();

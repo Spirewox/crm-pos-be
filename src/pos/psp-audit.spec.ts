@@ -55,7 +55,7 @@ describe('PSP audit sanitization and transport', () => {
   it('records network failure classes without copying unsafe error messages', async () => {
     const records: any[] = [];
     jest.spyOn(global, 'fetch').mockRejectedValue(new TypeError('secret-key and customer details'));
-    await expect(auditedPspFetch('https://example.test', {}, { context: { provider_id: 'bachs', account_key: 'bachs' },
+    await expect(auditedPspFetch('https://example.test', {}, { context: { provider_id: 'squad', account_key: 'squad' },
       write: async row => { records.push(row); } })).rejects.toBeInstanceOf(TypeError);
     expect(records[1]).toMatchObject({ stage: 'transport_error', error_code: 'TypeError' });
     expect(JSON.stringify(records)).not.toContain('secret-key');

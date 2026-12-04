@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'crypto';
 import { ProviderFailure } from './payment-provider';
+import { paymentLog } from './payment-trace';
 
 export type AuditContext = {
   provider_id: 'moniepoint' | 'squad' | 'bachs'; account_key: string;
@@ -53,11 +54,18 @@ export async function auditedPspFetch(url: string, init: RequestInit, audit?: Au
   const exchange_id = randomUUID(), started = Date.now(), endpoint = new URL(url);
   const common = { ...audit.context, exchange_id, direction: 'outbound', method: init.method || 'GET',
     endpoint: endpoint.origin + endpoint.pathname, operation: init.method === 'GET' ? 'status_lookup' : 'payment_request' };
+  const logBase = { provider: audit.context.provider_id, operation: common.operation, method: common.method, endpoint: endpoint.pathname,
+    merchant_reference: audit.context.merchant_reference, location_id: audit.context.location_id, device_id: audit.context.device_id, exchange_id };
   try { await audit.write({ ...common, stage: 'request_intent', ...auditBody(typeof init.body === 'string' ? init.body : '') }); }
-  catch { throw new ProviderFailure('Payment audit storage is unavailable. No provider request was sent.', true); }
+  catch {
+    paymentLog('error', 'pos_provider_call_not_sent', { ...logBase, reason: 'audit_storage_unavailable' });
+    throw new ProviderFailure('Payment audit storage is unavailable. No provider request was sent.', true);
+  }
   let response: Response;
   try { response = await fetch(url, init); }
   catch (error) {
+    paymentLog('error', 'pos_provider_call_failed', { ...logBase, elapsed_ms: Date.now() - started,
+      error: error instanceof Error ? error.name : 'TransportError' });
     try { await audit.write({ ...common, stage: 'transport_error', elapsed_ms: Date.now() - started,
       error_code: error instanceof Error && ['TimeoutError', 'AbortError', 'TypeError'].includes(error.name) ? error.name : 'TransportError' }); }
     catch { /* The durable intent remains unresolved; never pretend the provider failed definitively. */ }
@@ -72,5 +80,6 @@ export async function auditedPspFetch(url: string, init: RequestInit, audit?: Au
       provider_transaction_id: data?.transactionReference || data?.transaction_reference || audit.context.provider_transaction_id,
       ...auditBody(raw) });
   } catch { throw new ProviderFailure('Provider response could not be audited. The payment result is unknown; check the original request.', false); }
+  paymentLog(response.ok ? 'info' : 'warn', 'pos_provider_call', { ...logBase, status: response.status, elapsed_ms: Date.now() - started });
   return response;
 }

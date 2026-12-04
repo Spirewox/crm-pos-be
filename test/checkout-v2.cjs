@@ -933,20 +933,4 @@ describe('customer checkout and payment recovery', () => {
     assert.equal((await webhook(payment)).status, 201); await service.tick();
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
-
-  it('retains verified historical Bachs deliveries with their provider and exact body hash', async () => {
-    process.env.BACHS_API_KEY = 'sk_sandbox_audit'; process.env.BACHS_WEBHOOK_SECRET = 'bachs-audit-secret';
-    try {
-      const raw = JSON.stringify({ id: 'legacy-event', type: 'collection.succeeded', data: { checkout_id: 'unknown-legacy', amount: '100.00', currency: 'NGN', status: 'paid' } });
-      const timestamp = String(Math.floor(Date.now() / 1000));
-      const signature = crypto.createHmac('sha256', 'bachs-audit-secret').update(`${timestamp}.${raw}`).digest('hex');
-      const response = await fetch(base + '/pos/webhooks/bachs', { method: 'POST', body: raw,
-        headers: { 'Content-Type': 'application/json', 'x-bachs-timestamp': timestamp, 'x-bachs-signature': signature } });
-      assert.equal(response.status, 201);
-      const record = await db.collection('pos_psp_audit').findOne({ provider_id: 'bachs', stage: 'webhook_result' });
-      assert.equal(record.verification_result, 'valid'); assert.equal(record.merchant_reference, 'unknown-legacy');
-      assert.equal(record.body_sha256, crypto.createHash('sha256').update(raw).digest('hex'));
-      assert.equal(await db.model('Sale').countDocuments(), 0);
-    } finally { delete process.env.BACHS_API_KEY; delete process.env.BACHS_WEBHOOK_SECRET; }
-  });
 });

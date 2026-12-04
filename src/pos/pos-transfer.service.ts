@@ -6,7 +6,6 @@ import { Model, Types } from 'mongoose';
 import { PosJwtPayload } from './pos-auth';
 import { PosService } from './pos.service';
 import { paymentLogText } from './payment-log';
-import { BachsProvider } from './bachs-provider';
 import { SquadClient } from './squad.client';
 import { PaymentEvidence, PaymentProvider, PaymentProviderId, ProviderFailure, TRANSFER_NEEDS_REVIEW, TRANSFER_STAFF_EMAIL_REQUIRED } from './payment-provider';
 
@@ -31,7 +30,6 @@ export class PosTransferService {
       merchant_reference: row.client_sale_id, checkout_id: row.checkout_id, amount_kobo: row.cart_total_kobo,
     } : {}) });
     if (id === 'squad' && process.env.SQUAD_DVA_APPROVED === 'true' && process.env.SQUAD_CONTRACT_VERIFIED === 'true' && process.env.SQUAD_SECRET_KEY) return new SquadClient(process.env.SQUAD_SECRET_KEY, undefined, audit);
-    if (id === 'bachs' && process.env.BACHS_API_KEY) return new BachsProvider(process.env.BACHS_API_KEY, process.env.BACHS_WEBHOOK_SECRET || '', audit);
     throw new ServiceUnavailableException('This payment provider is not available');
   }
 
@@ -124,7 +122,7 @@ export class PosTransferService {
     const row = await this.transfers.findOne({ client_sale_id: clientSaleId });
     if (!row) throw new NotFoundException('Transfer not found');
     await this.scope(user, row);
-    if (refresh && UNRESOLVED.includes(row.status) && row.checkout_id) await this.applyEvidence(row.client_sale_id, await this.provider(row.provider || 'bachs', row).check(row.checkout_id, row.payable_kobo));
+    if (refresh && UNRESOLVED.includes(row.status) && row.checkout_id && row.provider === 'squad') await this.applyEvidence(row.client_sale_id, await this.provider('squad', row).check(row.checkout_id, row.payable_kobo));
     return this.view(await this.transfers.findById(row._id), user);
   }
 
@@ -185,14 +183,13 @@ export class PosTransferService {
     });
   }
 
-  async handleWebhook(raw: string, headers: Record<string, string | string[] | undefined>, providerId: PaymentProviderId = 'bachs', trace?: WebhookTrace) {
+  async handleWebhook(raw: string, headers: Record<string, string | string[] | undefined>, providerId: PaymentProviderId, trace?: WebhookTrace) {
     let evidence: PaymentEvidence | null;
     try { evidence = this.provider(providerId).webhook(raw, headers); }
     catch { trace?.rejected('invalid_signature_or_payload'); throw new BadRequestException('Invalid payment webhook'); }
     trace?.verified(evidence);
     if (!evidence) return { received: true };
-    const providerFilter = providerId === 'bachs' ? { $or: [{ provider: 'bachs' }, { provider: { $exists: false } }] } : { provider: providerId };
-    const row = await this.transfers.findOne({ $and: [providerFilter, { $or: [{ checkout_id: evidence.reference }, { client_sale_id: evidence.reference }] }] });
+    const row = await this.transfers.findOne({ $and: [{ provider: providerId }, { $or: [{ checkout_id: evidence.reference }, { client_sale_id: evidence.reference }] }] });
     if (row) {
       if (providerId === 'squad' && evidence.status === 'paid') {
         // DVA v2 signs reference and amount but not status. Cross-check status.

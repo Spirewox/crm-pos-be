@@ -1,4 +1,4 @@
-export type PaymentProviderId = 'bachs' | 'squad';
+export type PaymentProviderId = 'squad';
 export type TransferInstructions = {
   checkoutId: string;
   bankName: string;

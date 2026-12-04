@@ -3,17 +3,17 @@
 ## Deploy and activate
 
 1. Deploy the CRM backend inventory guards before activating new transfer payments. All inventory/sales HTTP mutations now run in MongoDB transactions. MongoDB must be a replica set or sharded cluster. Standalone MongoDB is unsupported; there is no fallback.
-2. Deploy POS backend and frontend with `POS_PAYMENT_RESERVATIONS_ENABLED=false`. Existing records keep their Bachs provider. Manual receipt confirmation defaults off at every location.
+2. Deploy POS backend and frontend with `POS_PAYMENT_RESERVATIONS_ENABLED=false`. Existing records keep their historical Bachs provider label. Manual receipt confirmation defaults off at every location.
 3. Build POS backend (`pnpm build`). Run `node dist/scripts/payment-reservations.js` against the intended environment for a preflight/dry-run. It reports unresolved records and MongoDB topology without printing credentials.
 4. Set `CRM_RESERVATION_GUARDS_DEPLOYED=true` only after both stock-writing services are upgraded. Run `node dist/scripts/payment-reservations.js --apply` during a checkout maintenance window. The idempotent backfill reserves available stock for old unresolved transfers. Insufficient stock or changed prices are flagged; no stock is invented. Resolve or cancel flagged transfers and rerun until `ready:true`.
 5. Enable `POS_PAYMENT_RESERVATIONS_ENABLED=true`. Provider discovery and new transfer creation require both this flag and the database readiness marker. Deploy all tills before reopening checkout: old cached/offline clients cannot promise shared availability. New cash/credit sales require server acknowledgement too.
-6. Configure Bachs with its existing `BACHS_API_KEY` and `BACHS_WEBHOOK_SECRET`. Configure Squad using `SQUAD_SECRET_KEY`, `SQUAD_DVA_APPROVED=true`, and `SQUAD_CONTRACT_VERIFIED=true` only after Squad has profiled the merchant, provided a virtual-account pool, and confirmed the current contract and charges. Sandbox keys use `sandbox-api-d.squadco.com`; live keys use `api-d.squadco.com`. Do not enable live mode until UAT passes.
-7. Configure Squad's callback to `POST /pos/webhooks/squad`. Existing Bachs callback stays `POST /pos/webhooks/bachs`. Enable manual confirmation per location in CRM POS → Tills (company administrators only).
+6. Bachs has been removed; old Bachs transfers can only be finished by manual confirmation. Configure Squad using `SQUAD_SECRET_KEY`, `SQUAD_DVA_APPROVED=true`, and `SQUAD_CONTRACT_VERIFIED=true` only after Squad has profiled the merchant, provided a virtual-account pool, and confirmed the current contract and charges. Sandbox keys use `sandbox-api-d.squadco.com`; live keys use `api-d.squadco.com`. Do not enable live mode until UAT passes.
+7. Configure Squad's callback to `POST /pos/webhooks/squad`. Enable manual confirmation per location in CRM POS → Tills (company administrators only).
 
 ## Contracts
 
 - `GET /pos/payments/options`: available `{id,name}` providers and location manual-confirmation setting.
-- `POST /pos/payments/transfers`: existing cart payload plus `provider: 'bachs'|'squad'`. The response includes provider-confirmed `cartTotalKobo`, `feeKobo`, `payableKobo`, reservation state and allowed actions. No account instructions are shown by the till until the cashier accepts the total.
+- `POST /pos/payments/transfers`: existing cart payload plus `provider: 'squad'`. The response includes provider-confirmed `cartTotalKobo`, `feeKobo`, `payableKobo`, reservation state and allowed actions. No account instructions are shown by the till until the cashier accepts the total.
 - `POST /pos/payments/transfers/:clientSaleId/confirm-received`: no client-supplied amount or actor. Checks setting, originating cashier/location manager, unresolved state and held stock. Records confirmation source, actor, amount and time. Automatic confirmations share the same atomic completion path.
 - `PATCH /hub/:id/pos-payment-settings` (CRM): `{manualConfirmationEnabled:boolean}`, restricted to `company_admin` with `manage_hubs` permission.
 - Transfer listing includes expired/review/initializing payments. Managers see all location records and cancelled records with late-payment evidence; cashiers see their own. Stock is held until explicit cancellation or successful completion, not released on provider expiry.

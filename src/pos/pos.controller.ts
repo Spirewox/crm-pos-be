@@ -173,12 +173,6 @@ export class PosController {
   @Post('payments/transfers/:clientSaleId/confirm-received')
   confirmReceived(@PosUser() user: PosJwtPayload, @Param('clientSaleId') id: string) { return this.transfers.confirmReceived(user, id); }
 
-  @Post('webhooks/bachs')
-  bachsWebhook(@Req() req: RawBodyRequest<Request>) {
-    const raw = req.rawBody?.toString('utf8') || '';
-    return this.audit.webhook('bachs', 'bachs', req.rawBody || raw, req.headers, trace => this.transfers.handleWebhook(raw, req.headers, 'bachs', trace));
-  }
-
   @UseGuards(PosJwtGuard)
   @Post('payments/transfers')
   startTransfer(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) {

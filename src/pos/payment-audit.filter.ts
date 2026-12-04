@@ -3,6 +3,7 @@ import { BaseExceptionFilter, HttpAdapterHost } from '@nestjs/core';
 import { randomUUID } from 'crypto';
 import { PspAuditService } from './psp-audit.service';
 import { auditBody } from './psp-audit';
+import { isPaymentPath, paymentLog, safeMessage } from './payment-trace';
 
 /** Parser failures happen before the webhook controller can record the delivery. */
 @Catch()
@@ -12,7 +13,7 @@ export class PaymentAuditFilter extends BaseExceptionFilter {
 
   async catch(error: any, host: ArgumentsHost) {
     const req = host.switchToHttp().getRequest();
-    const match = String(req.originalUrl || '').split('?')[0].match(/^\/pos\/webhooks\/(squad|bachs|moniepoint\/([^/]+))\/?$/);
+    const match = String(req.originalUrl || '').split('?')[0].match(/^\/pos\/webhooks\/(squad|moniepoint\/([^/]+))\/?$/);
     const malformedJson = req.rawBody && req.body === undefined && error?.getStatus?.() === 400;
     if (match && (malformedJson || ['entity.parse.failed', 'entity.too.large'].includes(error?.type))) {
       try {
@@ -25,6 +26,19 @@ export class PaymentAuditFilter extends BaseExceptionFilter {
       } catch {
         return host.switchToHttp().getResponse().status(503).json({ statusCode: 503, message: 'Payment audit storage unavailable; webhook not acknowledged' });
       }
+    }
+    const path = String(req.originalUrl || '').split('?')[0];
+    if (isPaymentPath(path)) {
+      const status = typeof error?.getStatus === 'function' ? error.getStatus() : 500;
+      const body = typeof error?.getResponse === 'function' ? error.getResponse() : null;
+      const user = req.posUser;
+      paymentLog(status >= 500 ? 'error' : 'warn', 'pos_payment_request_failed', {
+        method: req.method, path, status,
+        message: safeMessage(body && typeof body === 'object' ? (body as any).message : body ?? error?.message),
+        error: error?.name, location_id: user?.hubId, device_id: user?.deviceId, cashier_id: user?.sub, role: user?.role,
+        // Unexpected errors: name the stage, not the stack.
+        ...(status >= 500 && !(typeof error?.getStatus === 'function') ? { unexpected: true } : {}),
+      });
     }
     super.catch(error, host);
   }

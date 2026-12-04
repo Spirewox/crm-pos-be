@@ -1,7 +1,13 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { PaymentEvidence, PaymentProvider, ProviderFailure, TRANSFER_STAFF_EMAIL_REQUIRED, TransferInstructions } from './payment-provider';
-import { nairaToKobo } from './bachs.client';
 import { auditedPspFetch, type AuditHttp } from './psp-audit';
+import { paymentLog, safeMessage } from './payment-trace';
+
+function nairaToKobo(amount: string | number) {
+  const naira = typeof amount === 'number' ? amount : Number(String(amount).replace(/,/g, ''));
+  if (!Number.isFinite(naira)) return 0;
+  return Math.round(naira * 100);
+}
 
 // DVA v2 contract: https://squadinc.gitbook.io/virtual-accounts/reference/dynamic-virtual-account-v2
 // Activation requires explicit merchant profiling and contract verification.
@@ -21,6 +27,9 @@ export class SquadClient implements PaymentProvider {
     } catch (error) { if (error instanceof ProviderFailure) throw error; throw new ProviderFailure('Squad response is unknown. Stock remains held; check this payment before trying again.', false); }
     const result = await response.json().catch(() => null);
     if (!response.ok || !result?.success) {
+      // Squad's own reason (e.g. merchant not profiled, invalid key) is what explains a sandbox failure.
+      paymentLog('warn', 'pos_squad_refused', { endpoint: path.split('?')[0], status: response.status, success: result?.success ?? null,
+        message: safeMessage(result?.message), merchant_reference: this.audit?.context.merchant_reference });
       // Timeouts, server errors and duplicate-reference responses do not prove failure.
       throw new ProviderFailure('Squad could not create or retrieve this transfer.', [400, 401, 403, 404, 422].includes(response.status));
     }
