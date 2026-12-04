@@ -12,9 +12,8 @@ import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcryptjs';
-import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { PosJwtPayload } from './pos-auth';
-import { PosPasskeyService } from './pos-passkey.service';
+import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 
 const POS_ROLES = new Set(['cashier', 'hub_manager']);
 const PIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
@@ -491,7 +490,7 @@ export class PosService {
     pin: string;
     deviceId?: string;
     deviceLabel?: string;
-    assertion?: AuthenticationResponseJSON;
+    assertion?: TillAssertion;
   }) {
     const pin = String(dto.pin ?? '').trim();
     if (!/^\d{4}$/.test(pin)) throw new BadRequestException('PIN must be 4 digits');

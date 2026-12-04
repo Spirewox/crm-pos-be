@@ -72,6 +72,8 @@ export const PosDeviceSchema = new Schema(
     revoked: { type: Boolean, default: false },
     credential_device_type: String,
     credential_backed_up: Boolean,
+    // 'device-key' (Android app, see pos/device-key.ts) or 'passkey'; unset on older passkey rows.
+    key_type: String,
   },
   { collection: 'pos_devices', timestamps: true },
 );

@@ -17,6 +17,14 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import {
+  DEVICE_KEY_TYPE,
+  deviceKeyCredentialId,
+  deviceKeyObject,
+  isDeviceKeyAssertion,
+  verifyDeviceKeySignature,
+  type DeviceKeyAssertion,
+} from './device-key';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_TTL_MS = 60 * 60 * 1000;
@@ -36,8 +44,13 @@ type DeviceDoc = {
   revoked?: boolean;
   credential_device_type?: string;
   credential_backed_up?: boolean;
+  /** 'device-key' for the Android app's key (./device-key.ts); unset or 'passkey' for WebAuthn. */
+  key_type?: string;
   save: () => Promise<unknown>;
 };
+
+/** A sign-in proof: a WebAuthn assertion (passkey tills) or a device-key signature (Android app tills). */
+export type TillAssertion = AuthenticationResponseJSON | DeviceKeyAssertion;
 
 type CodeDoc = {
   code_hash: string;
@@ -110,7 +123,18 @@ export class PosPasskeyService {
     if (!id) return { registered: false, passkey: false };
     const device = await this.deviceModel.findOne({ device_id: id, revoked: { $ne: true } }).lean();
     if (!device) return { registered: false, passkey: false };
-    return { registered: true, passkey: Boolean(device.credential_id && device.public_key) };
+    // `passkey` means "unlocks with a key", whichever kind, so older clients still ask for one.
+    const keyed = Boolean(device.credential_id && device.public_key);
+    return {
+      registered: true,
+      passkey: keyed,
+      ...(keyed
+        ? {
+            keyType:
+              device.key_type === DEVICE_KEY_TYPE ? DEVICE_KEY_TYPE : 'passkey',
+          }
+        : {}),
+    };
   }
 
   private async liveCode(code: string) {
@@ -181,26 +205,23 @@ export class PosPasskeyService {
     deviceId: string;
     code: string;
     label?: string;
-    response: RegistrationResponseJSON;
+    response?: RegistrationResponseJSON;
+    /** Android app tills: the device's public key and its signature over the registration challenge. */
+    deviceKey?: { publicKey?: unknown; signature?: unknown };
   }) {
     const id = input.deviceId.trim();
     if (!id) throw new BadRequestException('deviceId is required');
+    if (!input.response && !input.deviceKey) {
+      throw new BadRequestException('A passkey or device key is required');
+    }
     const row = await this.liveCode(input.code);
     const expectedChallenge = await this.takeChallenge(id, 'registration');
-    let verification;
-    try {
-      verification = await verifyRegistrationResponse({
-        response: input.response,
-        expectedChallenge,
-        expectedOrigin: this.origins(),
-        expectedRPID: this.rpID(),
-        requireUserVerification: true,
-      });
-    } catch {
-      throw new ForbiddenException('This till could not be registered');
-    }
-    if (!verification.verified) throw new ForbiddenException('This till could not be registered');
-    const credential = verification.registrationInfo.credential;
+    const key = input.deviceKey
+      ? this.verifyDeviceKeyRegistration(id, expectedChallenge, input.deviceKey)
+      : await this.verifyPasskeyRegistration(
+          input.response!,
+          expectedChallenge,
+        );
     const now = new Date();
     const existing = await this.deviceModel.findOne({ device_id: id });
     if (existing && !existing.revoked && String(existing.hub) !== String(row.hub)) {
@@ -211,13 +232,8 @@ export class PosPasskeyService {
       hub: claimed.hub,
       label: await this.tillLabel(claimed.hub, existing),
       last_seen: now,
-      credential_id: credential.id,
-      public_key: isoBase64URL.fromBuffer(credential.publicKey),
-      sign_count: credential.counter,
-      transports: credential.transports,
+      ...key,
       revoked: false,
-      credential_device_type: verification.registrationInfo.credentialDeviceType,
-      credential_backed_up: verification.registrationInfo.credentialBackedUp,
     };
     const doc = existing
       ? await this.deviceModel.findOneAndUpdate({ device_id: id }, { $set: fields }, { returnDocument: 'after' })
@@ -227,8 +243,70 @@ export class PosPasskeyService {
     return {
       deviceId: id,
       hubId: String(claimed.hub),
-      credentialId: credential.id,
+      credentialId: key.credential_id,
       label: doc?.label,
+    };
+  }
+
+  private async verifyPasskeyRegistration(
+    response: RegistrationResponseJSON,
+    expectedChallenge: string,
+  ) {
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response,
+        expectedChallenge,
+        expectedOrigin: this.origins(),
+        expectedRPID: this.rpID(),
+        requireUserVerification: true,
+      });
+    } catch {
+      throw new ForbiddenException('This till could not be registered');
+    }
+    if (!verification.verified) {
+      throw new ForbiddenException('This till could not be registered');
+    }
+    const credential = verification.registrationInfo.credential;
+    return {
+      key_type: 'passkey',
+      credential_id: credential.id,
+      public_key: isoBase64URL.fromBuffer(credential.publicKey),
+      sign_count: credential.counter,
+      transports: credential.transports,
+      credential_device_type: verification.registrationInfo.credentialDeviceType,
+      credential_backed_up: verification.registrationInfo.credentialBackedUp,
+    };
+  }
+
+  private verifyDeviceKeyRegistration(
+    deviceId: string,
+    challenge: string,
+    deviceKey: { publicKey?: unknown; signature?: unknown },
+  ) {
+    const publicKey = deviceKey.publicKey;
+    if (typeof publicKey !== 'string' || !deviceKeyObject(publicKey)) {
+      throw new BadRequestException('The device key is not valid');
+    }
+    if (
+      !verifyDeviceKeySignature(
+        publicKey,
+        'register',
+        deviceId,
+        challenge,
+        deviceKey.signature,
+      )
+    ) {
+      throw new ForbiddenException('This till could not be registered');
+    }
+    return {
+      key_type: DEVICE_KEY_TYPE,
+      credential_id: deviceKeyCredentialId(publicKey),
+      public_key: publicKey,
+      sign_count: 0,
+      transports: undefined,
+      credential_device_type: DEVICE_KEY_TYPE,
+      credential_backed_up: false,
     };
   }
 
@@ -237,6 +315,11 @@ export class PosPasskeyService {
     const device = await this.deviceModel.findOne({ device_id: id, revoked: { $ne: true } }).lean();
     if (!device) throw new ForbiddenException('This till is not registered');
     if (!device.credential_id || !device.public_key) return { legacy: true as const };
+    if (device.key_type === DEVICE_KEY_TYPE) {
+      const challenge = randomBytes(32).toString('base64url');
+      await this.saveChallenge(id, 'authentication', challenge);
+      return { legacy: false as const, deviceKey: true as const, challenge };
+    }
     const options = await generateAuthenticationOptions({
       rpID: this.rpID(),
       allowCredentials: [{ id: device.credential_id, transports: device.transports }],
@@ -247,12 +330,33 @@ export class PosPasskeyService {
     return { legacy: false as const, options };
   }
 
-  async verifyAssertion(deviceId: string, response: AuthenticationResponseJSON) {
+  async verifyAssertion(deviceId: string, response: TillAssertion) {
     const device = await this.deviceModel.findOne({ device_id: deviceId, revoked: { $ne: true } });
     if (!device) throw new ForbiddenException('This till is not registered');
     if (!device.credential_id || !device.public_key) return device;
     if (!response) throw new ForbiddenException('This till must be unlocked with its passkey');
     const expectedChallenge = await this.takeChallenge(deviceId, 'authentication');
+    if (device.key_type === DEVICE_KEY_TYPE) {
+      // A passkey assertion can't unlock a device-key till, nor the other way round.
+      if (
+        !isDeviceKeyAssertion(response) ||
+        !verifyDeviceKeySignature(
+          device.public_key,
+          'unlock',
+          deviceId,
+          expectedChallenge,
+          response.signature,
+        )
+      ) {
+        throw new ForbiddenException('This till could not be unlocked');
+      }
+      device.last_seen = new Date();
+      await device.save();
+      return device;
+    }
+    if (isDeviceKeyAssertion(response)) {
+      throw new ForbiddenException('This till could not be unlocked');
+    }
     let verification;
     try {
       verification = await verifyAuthenticationResponse({

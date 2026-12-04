@@ -2,10 +2,10 @@ import { Body, Controller, Get, Inject, Param, Patch, Post, Query, Req, UseGuard
 import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
-import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
+import type { RegistrationResponseJSON } from '@simplewebauthn/server';
 import { PosJwtGuard, PosUser, type PosJwtPayload } from './pos-auth';
 import { PosService } from './pos.service';
-import { PosPasskeyService } from './pos-passkey.service';
+import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
 import { CheckoutService } from './checkout.service';
 import { androidAppVersion } from './app-version';
@@ -63,7 +63,7 @@ export class PosController {
       pin: string;
       deviceId?: string;
       deviceLabel?: string;
-      assertion?: AuthenticationResponseJSON;
+      assertion?: TillAssertion;
     },
   ) {
     return this.posService.verifyPin(body);
@@ -100,13 +100,23 @@ export class PosController {
 
   @Post('devices/enroll')
   enroll(
-    @Body() body: { deviceId?: string; code?: string; label?: string; response: RegistrationResponseJSON },
+    @Body()
+    body: {
+      deviceId?: string;
+      code?: string;
+      label?: string;
+      /** Web tills: the WebAuthn registration response. */
+      response?: RegistrationResponseJSON;
+      /** Android app tills: see device-key.ts. */
+      deviceKey?: { publicKey?: unknown; signature?: unknown };
+    },
   ) {
     return this.passkeys.enroll({
       deviceId: String(body.deviceId || ''),
       code: String(body.code || ''),
       label: body.label,
       response: body.response,
+      deviceKey: body.deviceKey,
     });
   }
 
