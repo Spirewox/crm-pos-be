@@ -14,6 +14,7 @@ import { isEventId } from '../events/event-outbox';
 import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 
+const TRANSFER_GRACE_MS = 5 * 60_000;
 const ACTIVE = ['queued', 'pending', 'unknown', 'review'];
 const SQUAD_REMOVED = 'Squad is no longer supported. If the customer paid, confirm the money manually.';
 const COMPLETED_PAGE = 100;
@@ -47,7 +48,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   private atomic<T>(work: () => Promise<T>): Promise<T> { return this.pos.inventoryTransaction(work); }
 
   onModuleInit() {
-    if (process.env.POS_PAYMENT_WORKER_ENABLED === 'false' || bullmqReconciliationEnabled()) return;
+    if (process.env.POS_PAYMENT_WORKER_ENABLED === 'false') return;
     this.timer = setInterval(() => { void this.tick().catch(() => undefined); }, 1000);
     this.timer.unref();
   }
@@ -153,7 +154,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const attempts = await this.model('PosPaymentAttempt').find({ checkout: row._id }).sort({ createdAt: 1 }).lean();
     return { id: String(row._id), clientSaleId: row.client_sale_id, kind: row.kind, customerId: String(row.customer), customerName: row.customer_name,
       status: row.status, paymentMode: row.mode, totalKobo: row.total_kobo, dueKobo: row.due_kobo, creditKobo: row.credit_kobo,
-      dueDate: row.due_date, receipt: row.receipt || null, reviewReason: row.review_reason || null, createdAt: row.createdAt,
+      transferGraceUntil: row.transfer_grace_until ?? null, dueDate: row.due_date, receipt: row.receipt || null, reviewReason: row.review_reason || null, createdAt: row.createdAt,
       canConfirmReceived: ['awaiting', 'review'].includes(row.status) && row.due_kobo > 0,
       attempts: attempts.map(a => ({ id: String(a._id), clientAttemptId: a.client_attempt_id, reference: a.merchant_reference, providerReference: a.provider_reference, providerPaidAt: a.provider_paid_at, provider: a.provider,
         method: a.method, status: a.status, amountKobo: a.amount_kobo, payableKobo: a.payable_kobo ?? null,
@@ -420,6 +421,14 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         { _id: current._id, ...(pollOwner ? activeLease(pollOwner) : {}) }, { $set: changes });
       if (event.status === 'failed') {
         if (current.status === 'paid' || !(await updateNonSettlement({ status: 'failed' })).matchedCount) return null;
+        // The terminal chooses the payment method. A timed cancellation with no
+        // response code and no known card method is the observed expiry signal.
+        if (current.provider === 'moniepoint' && event.terminalCancelled && event.method !== 'Card' &&
+          Date.now() - +new Date(current.createdAt) >= TRANSFER_GRACE_MS - 15_000 &&
+          row.kind === 'sale' && row.mode === 'full_payment' && row.status === 'awaiting' && !row.transfer_grace_until) {
+          row.transfer_grace_until = new Date(Date.now() + TRANSFER_GRACE_MS);
+          await row.save();
+        }
         if (current.terminal_lock) await this.model('PosTerminalLock').deleteOne({ _id: current.terminal_lock, attempt: current._id });
         return null;
       }
@@ -534,10 +543,11 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         saleWeightKg: line.saleWeightKg })) : [],
       subtotal: snap?.subtotal ?? row.total_kobo, discount: snap?.discount || 0, tax: snap?.tax || 0,
       taxRatePct: snap?.taxRatePct, taxInclusive: snap?.taxInclusive, total: row.total_kobo, payments, change: 0, status: 'completed', createdAt: row.createdAt || now, syncState: 'synced',
-      receiptPayment: { provider: attempt?.provider || (source === 'credit' ? 'credit' : 'manual'), checkoutReference: attempt?.merchant_reference || row.manual?.externalReference,
+      receiptPayment: { provider: attempt?.provider || (row.mode === 'full_credit' ? 'credit' : 'manual'), checkoutReference: attempt?.merchant_reference || row.manual?.externalReference,
         feeKobo: attempt?.fee_kobo ?? 0, paidKobo: row.due_kobo + (attempt?.fee_kobo || 0), confirmedAt: now.toISOString(), confirmationSource: source,
         actualMethod: method, account: row.manual?.account },
     };
+    row.transfer_grace_until = undefined;
     row.status = 'completed'; row.settled_attempt = attempt ? String(attempt._id) : undefined; row.confirmed_at = now; row.confirmation_source = source;
     await row.save();
     await this.closeUnsentAttempts(row._id);
@@ -556,6 +566,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: ['pending', 'unknown', 'review', 'paid'] } })) throw new ConflictException('A payment may still arrive. Check the provider before cancelling.');
       await this.closeUnsentAttempts(row._id);
       if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
+      row.transfer_grace_until = undefined;
       row.status = 'cancelled'; await row.save();
     });
     return this.view(await this.model('PosCheckout').findById(id));
@@ -611,10 +622,81 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async claimTransferReminder(user: PosJwtPayload) {
+    if (user.role !== 'manager') throw new ForbiddenException('Manager access required');
+    await this.actor(user);
+    const row = await this.model('PosCheckout').findOneAndUpdate(
+      { hub: user.hubId, transfer_remind_at: { $lte: new Date() } },
+      { $unset: { transfer_remind_at: '' } }, { sort: { transfer_remind_at: 1 }, returnDocument: 'after' });
+    return { data: row ? { id: String(row._id), reference: row.client_sale_id, customerName: row.customer_name,
+      customerId: String(row.customer), creditId: String(row.credit), totalKobo: row.total_kobo } : null };
+  }
+
+  async snoozeTransferReminder(user: PosJwtPayload, id: string) {
+    if (user.role !== 'manager') throw new ForbiddenException('Manager access required');
+    const row = await this.row(user, id);
+    if (row.confirmation_source !== 'transfer_expiry') throw new ConflictException('This checkout has no transfer reminder');
+    await this.model('PosCheckout').updateOne({ _id: row._id, transfer_remind_at: null },
+      { $set: { transfer_remind_at: new Date(Date.now() + TRANSFER_GRACE_MS) } });
+    return { ok: true };
+  }
+
+  async resolveTransferCredit(user: PosJwtPayload, id: string, input: any) {
+    if (user.role !== 'manager') throw new ForbiddenException('Manager access required');
+    const checkout = await this.row(user, id);
+    return this.atomic(async () => {
+      const row = await this.lock(checkout._id);
+      if (row.confirmation_source !== 'transfer_expiry' || !row.credit) throw new ConflictException('Checkout is not transfer credit');
+      if (input.action === 'void') {
+        await this.pos.voidSale(user, row.client_sale_id, { reversalId: 'transfer-void-' + id, customerName: row.customer_name });
+      } else if (input.action === 'confirm') {
+        if (input.confirmed !== true || !String(input.account || '').trim() || !String(input.externalReference || '').trim()) {
+          throw new BadRequestException('Verify the transfer and enter its account and receipt reference');
+        }
+        const repayment = await this.create(user, {
+          clientSaleId: 'transfer-repayment-' + id, creditId: String(row.credit), customerId: String(row.customer),
+          amountKobo: row.total_kobo, shiftId: input.shiftId,
+        }, true);
+        await this.manual(user, repayment.id, {
+          confirmed: true, amountKobo: row.total_kobo, actualMethod: 'Transfer', account: input.account,
+          externalReference: input.externalReference, reason: 'Verified transfer after terminal expiry',
+        });
+      } else throw new BadRequestException('Choose confirm or void');
+      row.transfer_remind_at = undefined;
+      await row.save();
+      return { ok: true };
+    });
+  }
+
+  private async convertExpiredTransfers() {
+    const due = await this.model('PosCheckout').find({ status: 'awaiting', transfer_grace_until: { $lte: new Date() } })
+      .select('_id').sort({ transfer_grace_until: 1 }).limit(10).lean();
+    for (const candidate of due) {
+      await this.atomic(async () => {
+        const row = await this.lock(candidate._id);
+        if (row.status !== 'awaiting' || !row.transfer_grace_until || +row.transfer_grace_until > Date.now()) return;
+        if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: [...ACTIVE, 'paid'] } })) {
+          row.transfer_grace_until = new Date(Date.now() + 15_000);
+          await row.save();
+          return;
+        }
+        row.mode = 'full_credit';
+        row.due_kobo = 0;
+        row.credit_kobo = row.total_kobo;
+        // Unpaid transfers remain due the same business day in Lagos.
+        const lagosDay = new Date(Date.now() + 3_600_000).toISOString().slice(0, 10);
+        row.due_date = new Date(lagosDay + 'T23:59:59+01:00');
+        row.transfer_remind_at = new Date();
+        await this.complete(row, undefined, 'transfer_expiry');
+      }).catch(error => eventLog('warn', 'expired_transfer_conversion_retry', { code: error?.code === 112 ? 'write_conflict' : 'conversion_error' }));
+    }
+  }
+
   async tick() {
-    if (bullmqReconciliationEnabled()) return;
     if (this.working) return; this.working = true;
     try {
+      await this.convertExpiredTransfers();
+      if (bullmqReconciliationEnabled()) return;
       for (let i = 0; i < 10; i++) {
         if (await this.processInbox() === 'empty') break;
       }

@@ -75,7 +75,7 @@ describe('customer checkout and payment recovery', () => {
         lookups.push(ref);
         if (!row) return json({}, 404);
         return json({ merchantReference: ref, businessOwnerId: 101, terminalSerial: row.terminalSerial,
-          processingStatus: row.paid ? 'PROCESSED' : 'PENDING', responseCode: row.paid ? '20000' : null,
+          processingStatus: row.paid ? 'PROCESSED' : row.cancelled ? 'CANCELLED' : 'PENDING', responseCode: row.paid ? '20000' : null,
           actualAmount: row.paid ? row.amount : null, transactionReference: `txn-${ref}`, actualPaymentMethod: row.actualPaymentMethod || 'POS_TRANSFER' });
       }
       if (path === '/virtual-account/initiate-dynamic-virtual-account') {
@@ -385,6 +385,74 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(await db.model('Sale').countDocuments(), 1);
     const reviews = await api('/checkouts/reviews', undefined, managerToken); assert.match(reviews.data.data[0].reason, /Additional payment/);
   });
+  it('creates one full-credit sale after an expired Moniepoint transfer and collects against it', async () => {
+    const checkout = await attempt(await create('expired-transfer'));
+    const payment = checkout.attempts[0];
+    requests.get(payment.reference).cancelled = true;
+    await db.model('PosPaymentAttempt').collection.updateOne({ _id: new Types.ObjectId(payment.id) },
+      { $set: { createdAt: new Date(Date.now() - 5 * 60_000) } });
+    const expired = await api('/checkouts/' + checkout.id + '?refresh=1');
+    assert.equal(expired.data.attempts[0].status, 'failed');
+    assert.ok(Date.parse(expired.data.transferGraceUntil) > Date.now());
+    assert.equal(await db.model('Sale').countDocuments(), 0);
+    await db.model('PosCheckout').updateOne({ _id: checkout.id }, { $set: { transfer_grace_until: new Date(0) } });
+    await service.tick();
+    await service.tick();
+
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'expired-transfer' });
+    assert.equal(sale.payment_mode, 'Full Credit');
+    assert.equal(sale.amount_paid, 0);
+    assert.equal(sale.status, 'Pending');
+    assert.equal(sale.items.length, 1);
+    assert.equal(await db.model('Sale').countDocuments(), 1);
+    const claim = () => api('/checkouts/transfer-reminders/claim', {}, managerToken);
+    assert.equal((await claim()).data.data.id, checkout.id);
+    assert.equal((await claim()).data.data, null);
+    const path = '/checkouts/' + checkout.id + '/transfer-credit/resolve';
+    const receipt = { action: 'confirm', confirmed: true, account: 'Bank', externalReference: 'bank-receipt-1' };
+    assert.equal((await api(path, receipt, managerToken)).status, 201);
+    assert.equal((await api(path, receipt, managerToken)).status, 201);
+    const credit = await db.model('CreditRecord').findById(sale.credit_record);
+    assert.equal(credit.amount_owed, 0);
+    assert.equal(credit.payments.length, 1);
+    assert.equal(await db.model('Sale').countDocuments(), 1);
+  });
+
+  it('can snooze and void an automatically credited sale without consuming stock twice', async () => {
+    const row = await attempt(await create('expired-then-void'));
+    await db.model('PosPaymentAttempt').updateOne({ _id: row.attempts[0].id }, { $set: { status: 'failed' } });
+    await db.model('PosCheckout').updateOne({ _id: row.id }, { $set: { transfer_grace_until: new Date(0) } });
+    await service.tick();
+    assert.equal((await db.model('Product').findById(product)).current_stock, 8);
+    const claim = () => api('/checkouts/transfer-reminders/claim', {}, managerToken);
+    assert.equal((await claim()).data.data.id, row.id);
+    assert.equal((await api('/checkouts/' + row.id + '/transfer-reminder/snooze', {}, managerToken)).status, 201);
+    assert.equal((await claim()).data.data, null);
+    await db.model('PosCheckout').updateOne({ _id: row.id }, { $set: { transfer_remind_at: new Date(0) } });
+    assert.equal((await claim()).data.data.id, row.id);
+    assert.equal((await claim()).data.data, null);
+    const path = '/checkouts/' + row.id + '/transfer-credit/resolve';
+    assert.equal((await api(path, { action: 'void' }, managerToken)).status, 201);
+    assert.equal((await api(path, { action: 'void' }, managerToken)).status, 201);
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'expired-then-void' });
+    assert.equal(sale.status, 'Voided');
+    assert.equal((await db.model('CreditRecord').findById(sale.credit_record)).status, 'Voided');
+    assert.equal((await db.model('Product').findById(product)).current_stock, 10);
+  });
+
+  it('keeps a transfer confirmed during the grace period as full payment', async () => {
+    const row = await attempt(await create('paid-during-grace'));
+    await db.model('PosPaymentAttempt').updateOne({ _id: row.attempts[0].id }, { $set: { status: 'failed' } });
+    await db.model('PosCheckout').updateOne({ _id: row.id }, { $set: { transfer_grace_until: new Date(Date.now() + 60_000) } });
+    assert.equal((await manual(row)).status, 201);
+    await service.tick();
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'paid-during-grace' });
+    assert.equal(sale.payment_mode, 'Full Payment');
+    assert.equal(sale.status, 'Paid');
+    assert.equal(await db.model('CreditRecord').countDocuments(), 0);
+    assert.equal((await api('/checkouts/transfer-reminders/claim', {}, managerToken)).data.data, null);
+  });
+
   it('corroborates manual confirmation of the same attempt and does not count it twice', async () => {
     const row = await attempt(await create('corroborated'));
     assert.equal((await manual(row, { attemptId: row.attempts[0].id })).status, 201);

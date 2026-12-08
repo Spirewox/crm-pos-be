@@ -26,6 +26,19 @@ export class CheckoutController {
     return completedSince ? this.checkouts.completedSince(user, completedSince) : this.checkouts.list(user, before);
   }
 
+  @Post('checkouts/transfer-reminders/claim') @UseGuards(PosJwtGuard)
+  claimTransferReminder(@PosUser() user: PosJwtPayload) { return this.checkouts.claimTransferReminder(user); }
+
+  @Post('checkouts/:id/transfer-reminder/snooze') @UseGuards(PosJwtGuard)
+  snoozeTransferReminder(@PosUser() user: PosJwtPayload, @Param('id') id: string) {
+    return this.checkouts.snoozeTransferReminder(user, id);
+  }
+
+  @Post('checkouts/:id/transfer-credit/resolve') @UseGuards(PosJwtGuard)
+  resolveTransferCredit(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.checkouts.resolveTransferCredit(user, id, body);
+  }
+
   @Post('checkouts') @UseGuards(PosJwtGuard)
   create(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) { return this.checkouts.create(user, body); }
 

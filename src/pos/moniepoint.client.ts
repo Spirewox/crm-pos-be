@@ -5,7 +5,7 @@ import { auditedPspFetch, type AuditHttp } from './psp-audit';
 
 export type TerminalEvidence = {
   reference: string; transactionReference?: string; eventId: string;
-  status: 'paid' | 'failed' | 'pending' | 'review'; amountKobo?: number;
+  status: 'paid' | 'failed' | 'pending' | 'review'; amountKobo?: number; terminalCancelled?: boolean;
   businessId?: string; businessOwnerId?: string; terminalSerial?: string;
   method?: 'Card' | 'Transfer'; currency?: string; paidAt?: string;
 };
@@ -95,7 +95,7 @@ export class MoniepointClient {
   async check(reference: string): Promise<TerminalEvidence> {
     const row = await this.request(`/v1/transactions/merchants/${encodeURIComponent(reference)}`);
     if (!row || row.merchantReference !== reference) throw new ProviderFailure('Moniepoint returned an unrelated payment.', false);
-    return { reference, eventId: `poll:${reference}`, status: outcome(row, true), transactionReference: providerReference(row.transactionReference),
+    return { reference, eventId: `poll:${reference}`, status: outcome(row, true), terminalCancelled: String(row.processingStatus).toUpperCase() === 'CANCELLED' && !row.responseCode, transactionReference: providerReference(row.transactionReference),
       amountKobo: row.actualAmount, businessOwnerId: String(row.businessOwnerId ?? ''), terminalSerial: row.terminalSerial,
       method: row.actualPaymentMethod === 'CARD_PURCHASE' ? 'Card' : row.actualPaymentMethod === 'POS_TRANSFER' ? 'Transfer' : undefined,
       currency: row.currency || 'NGN', paidAt: verifiedPaidAt(row, true) };

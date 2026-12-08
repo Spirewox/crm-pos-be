@@ -14,8 +14,11 @@ export const PosCheckoutSchema = new Schema({
   snapshot: Schema.Types.Mixed, allocations: Schema.Types.Mixed, sale_payload: Schema.Types.Mixed,
   settled_attempt: String, receipt: Schema.Types.Mixed, confirmed_at: Date, confirmation_source: String,
   manual: Schema.Types.Mixed, review_reason: String,
+  transfer_grace_until: Date, transfer_remind_at: Date,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });
+PosCheckoutSchema.index({ transfer_grace_until: 1 }, { sparse: true });
+PosCheckoutSchema.index({ hub: 1, transfer_remind_at: 1 });
 // Tills catch up on payments completed while they were offline (GET /pos/checkouts?completedSince=).
 PosCheckoutSchema.index({ hub: 1, status: 1, confirmed_at: 1 });
 
