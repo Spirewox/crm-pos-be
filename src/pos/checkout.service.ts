@@ -515,7 +515,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         row.credit = credit._id;
         await this.model('Sale').updateOne({ _id: row.sale_id }, { $set: { credit_record: credit._id } });
       }
-      await this.model('Customer').updateOne({ _id: row.customer }, { $inc: { total_orders: 1, total_spent: row.total_kobo / 100 } });
+      // The CRM works out a customer's orders and spend from their sales; nothing to store here.
       row.reservation_state = 'consumed';
     } else {
       // Write fence serializes with CRM's transaction-backed repayment path.
