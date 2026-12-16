@@ -1,9 +1,11 @@
-import { Body, Controller, Get, Inject, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Inject, Param, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import { CheckoutService } from './checkout.service';
 import { PosJwtGuard, type PosJwtPayload, PosUser } from './pos-auth';
+import { RECEIPT_PHOTO_MAX_BYTES, type UploadedPhoto } from './payment-review-photo';
 
 @Controller('pos')
 export class CheckoutController {
@@ -22,7 +24,9 @@ export class CheckoutController {
   reviews(@PosUser() user: PosJwtPayload) { return this.checkouts.reviews(user); }
 
   @Get('checkouts') @UseGuards(PosJwtGuard)
-  list(@PosUser() user: PosJwtPayload, @Query('before') before?: string, @Query('completedSince') completedSince?: string) {
+  list(@PosUser() user: PosJwtPayload, @Query('before') before?: string, @Query('completedSince') completedSince?: string,
+    @Query('paymentReview') paymentReview?: string) {
+    if (paymentReview === 'open') return this.checkouts.openReviews(user);
     return completedSince ? this.checkouts.completedSince(user, completedSince) : this.checkouts.list(user, before);
   }
 
@@ -50,6 +54,13 @@ export class CheckoutController {
 
   @Post('checkouts/:id/confirm-received') @UseGuards(PosJwtGuard)
   manual(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>) { return this.checkouts.manual(user, id, body); }
+
+  // Card, transfer and other payments: a reference, a receipt photo or both, checked by a reviewer in the CRM.
+  @Post('checkouts/:id/payment-review') @UseGuards(PosJwtGuard)
+  @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: RECEIPT_PHOTO_MAX_BYTES, files: 1 } }))
+  submitForReview(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>, @UploadedFile() photo?: UploadedPhoto) {
+    return this.checkouts.submitForReview(user, id, body, photo);
+  }
 
   @Post('checkouts/:id/cancel') @UseGuards(PosJwtGuard)
   cancel(@PosUser() user: PosJwtPayload, @Param('id') id: string) { return this.checkouts.cancel(user, id); }

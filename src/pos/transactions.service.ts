@@ -192,7 +192,7 @@ export class TransactionsService {
       filter.$or = [{ reference: regex }, { customer: regex }];
     }
     if (query.status === 'pending') {
-      filter.status = { $in: ['awaiting', 'review'] };
+      filter.status = { $in: ['awaiting', 'review', 'payment_review'] };
     } else if (query.status === 'resolved') {
       filter.status = { $in: ['completed', 'cancelled', 'voided', 'refunded'] };
     } else if (query.status) {
@@ -201,6 +201,7 @@ export class TransactionsService {
           'completed',
           'awaiting',
           'review',
+          'payment_review',
           'cancelled',
           'voided',
           'refunded',
@@ -464,7 +465,7 @@ export class TransactionsService {
       checkoutId:
         entry.source === 'checkout' &&
         canManage &&
-        ['awaiting', 'review'].includes(entry.status)
+        ['awaiting', 'review', 'payment_review'].includes(entry.status)
           ? String(row._id)
           : null,
       legacyTransferId:

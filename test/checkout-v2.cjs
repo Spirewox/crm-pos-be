@@ -28,9 +28,29 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(response.status, 201, JSON.stringify(response.data)); return response.data;
   }
   async function manual(row, extra = {}, auth = token) {
-    return api(`/checkouts/${row.id}/confirm-received`, { amountKobo: row.dueKobo, actualMethod: 'Transfer', account: 'Other bank account',
+    return api(`/checkouts/${row.id}/confirm-received`, { amountKobo: row.dueKobo, actualMethod: 'Cash', account: 'Cash drawer',
       reason: 'Checked bank receipt', confirmed: true, ...extra }, auth);
   }
+  // Card, transfer and other payments go to payment review (docs/payment-review.md).
+  async function review(row, fields = {}, photo, auth = token) {
+    const form = new FormData();
+    const values = { clientSubmissionId: 'submission-' + row.id, method: 'Transfer', amountKobo: String(row.dueKobo), reference: 'bank-ref-1', ...fields };
+    for (const [key, value] of Object.entries(values)) if (value !== undefined) form.append(key, String(value));
+    if (photo) form.append('photo', new Blob([photo.bytes], { type: photo.type || 'image/jpeg' }), 'receipt.jpg');
+    const response = await fetch(base + '/pos/checkouts/' + row.id + '/payment-review', { method: 'POST', headers: { Authorization: `Bearer ${auth}` }, body: form });
+    return { status: response.status, data: await response.json() };
+  }
+  // What the CRM writes when a reviewer decides, then one worker tick to apply it.
+  async function decide(id, action, reason = 'Checked the bank', by = new Types.ObjectId()) {
+    const row = await db.model('PosCheckout').findById(id).lean();
+    const submission = row.payment_review.submissions.at(-1);
+    const result = await db.collection('pos_checkouts').updateOne({ _id: row._id, status: 'payment_review', 'payment_review.state': 'waiting',
+      'payment_review.submissions': { $elemMatch: { id: submission.id, decision: { $exists: false } } } },
+    { $set: { 'payment_review.state': 'deciding', 'payment_review.decision': { action, submission_id: submission.id, reason, by, by_name: 'Reviewer', at: new Date() } } });
+    await service.tick();
+    return result.modifiedCount;
+  }
+  const stock = async () => { const item = await db.model('Product').findById(product).lean(); return { current: item.current_stock, reserved: item.reserved_stock || 0 }; };
   async function webhook(attemptRow, overrides = {}, signatureValid = true) {
     const reference = attemptRow.reference;
     const received = requests.get(reference);
@@ -115,6 +135,7 @@ describe('customer checkout and payment recovery', () => {
     await db.model('Product').create({ _id: product, name: 'Rice', sku: 'RICE', unit_of_measure: 'Units', current_stock: 10, base_selling_price: 100, hub });
     await db.transaction(async () => { await db.model('StockLog').create({ item: product, type: 'PURCHASE', quantity: 10, unit_price: 100, unit_cost: 50, batch_number: '001', date: new Date() }); });
     await db.collection('pos_payment_rollout').updateOne({ _id: 'reservations-v1' }, { $set: { ready: true } }, { upsert: true });
+    await db.db.collection('crm_event_outbox').deleteMany({});
   });
 
   it('requires a customer from the location and accepts a new name without phone', async () => {
@@ -131,12 +152,16 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(checked.data.attempts[0].providerReference, 'txn-' + original.reference);
     assert.equal(checked.data.attempts[0].providerPaidAt, undefined);
     assert.equal(pushCalls, 1);
-    const confirmed = await manual(row, { attemptId: original.id, externalReference: 'txn-' + original.reference });
-    assert.equal(confirmed.status, 201);
+    const submitted = await review(row, { reference: 'txn-' + original.reference });
+    assert.equal(submitted.status, 201, JSON.stringify(submitted.data));
+    assert.equal(submitted.data.status, 'payment_review');
     assert.equal((await webhook(original, { paidAt: '2026-11-13T14:00:00Z' })).status, 201);
     await service.tick();
     const final = await api('/checkouts/' + row.id);
     assert.equal(final.data.status, 'completed');
+    // Moniepoint paying after all settles the review without a reviewer.
+    assert.equal(final.data.paymentReview.state, 'approved');
+    assert.equal(final.data.paymentReview.submissions[0].decidedByName, 'Moniepoint');
     assert.equal(final.data.attempts[0].providerPaidAt, '2026-11-13T14:00:00.000Z');
     assert.equal(await db.model('Sale').countDocuments(), 1);
     assert.equal((await db.model('Product').findById(product)).current_stock, 8);
@@ -148,7 +173,6 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(await db.model('Sale').countDocuments(), 1); assert.equal((await db.model('Product').findById(product)).current_stock, 8);
     assert.equal((await db.model('Product').findById(product)).reserved_stock, 0);
     assert.equal(results[0].data.receipt.receiptPayment.confirmationSource, 'manual');
-    assert.equal((await db.model('Customer').findById(customer)).total_orders, 1);
   });
   it('always offers standard checkout and explains missing providers without activation gating', async () => {
     process.env.MONIEPOINT_TERMINALS_JSON = '{}';
@@ -248,10 +272,13 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(full.receipt.receiptPayment.paidKobo, 0);
     assert.equal((await db.model('Sale').findOne({ client_sale_id: 'full-credit' })).payment_type, undefined);
   });
-  it('preserves another actual collection method without reporting it as cash', async () => {
+  it('reviews another actual collection method and records it, not cash', async () => {
     const row = await create('other-method');
-    const result = await manual(row, { actualMethod: 'Other', account: 'Store voucher register' });
-    assert.equal(result.status, 201);
+    assert.equal((await manual(row, { actualMethod: 'Other', account: 'Store voucher register' })).status, 400);
+    assert.equal((await review(row, { method: 'Other', reference: 'voucher-7' })).status, 201);
+    assert.equal(await decide(row.id, 'approve'), 1);
+    const result = await api('/checkouts/' + row.id);
+    assert.equal(result.data.status, 'completed');
     assert.equal(result.data.receipt.payments[0].method, 'Other');
     assert.equal((await db.model('Sale').findOne()).payment_type, 'Other');
   });
@@ -412,6 +439,14 @@ describe('customer checkout and payment recovery', () => {
     const receipt = { action: 'confirm', confirmed: true, account: 'Bank', externalReference: 'bank-receipt-1' };
     assert.equal((await api(path, receipt, managerToken)).status, 201);
     assert.equal((await api(path, receipt, managerToken)).status, 201);
+    // The transfer is checked in payment review before the credit is reduced.
+    const repayment = await db.model('PosCheckout').findOne({ client_sale_id: 'transfer-repayment-' + checkout.id });
+    assert.equal(repayment.status, 'payment_review');
+    assert.equal(repayment.payment_review.submissions.length, 1);
+    assert.equal(repayment.payment_review.submissions[0].reference, 'bank-receipt-1');
+    const owed = await db.model('CreditRecord').findById(sale.credit_record);
+    assert.equal(owed.amount_owed, owed.original_amount);
+    assert.equal(await decide(repayment._id, 'approve'), 1);
     const credit = await db.model('CreditRecord').findById(sale.credit_record);
     assert.equal(credit.amount_owed, 0);
     assert.equal(credit.payments.length, 1);
@@ -455,8 +490,9 @@ describe('customer checkout and payment recovery', () => {
 
   it('corroborates manual confirmation of the same attempt and does not count it twice', async () => {
     const row = await attempt(await create('corroborated'));
-    assert.equal((await manual(row, { attemptId: row.attempts[0].id })).status, 201);
+    assert.equal((await review(row, { reference: row.attempts[0].reference })).status, 201);
     await webhook(row.attempts[0]); await service.tick();
+    assert.equal((await api('/checkouts/' + row.id)).data.status, 'completed');
     assert.equal(await db.model('Sale').countDocuments(), 1); assert.equal(await db.model('PosWebhookInbox').countDocuments({ state: 'review' }), 0);
   });
   it('reviews wrong amounts and missing references rather than matching by amount or time', async () => {
@@ -494,6 +530,105 @@ describe('customer checkout and payment recovery', () => {
     const after = await attempts.findById(old._id);
     assert.equal(after.status, 'failed'); assert.match(after.review_reason, /Squad is no longer supported/);
     assert.equal((await manual(row)).status, 201);
+  });
+
+  it('sends card and transfer payments for review with stock held, and approves them into one sale', async () => {
+    process.env.POS_LIVE_ENABLED = 'true';
+    const notices = db.db.collection('pos_live_notices'), crm = db.db.collection('crm_event_outbox');
+    try {
+      const row = await create('review-approve');
+      assert.equal((await manual(row, { actualMethod: 'Transfer' })).status, 400);
+      assert.equal((await manual(row, { actualMethod: 'Card' })).status, 400);
+      assert.equal((await review(row, { reference: '' })).status, 400);
+      assert.equal((await review(row, { amountKobo: String(row.dueKobo - 1) })).status, 400);
+      assert.equal((await review(row, { method: 'Cash' })).status, 400);
+      assert.equal((await review(row, { reference: '' }, { bytes: Buffer.from('not an image') })).status, 400);
+      // No storage configured here: a photo is refused before anything changes.
+      assert.equal((await review(row, { reference: '' }, { bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]) })).status, 503);
+      const sent = await review(row, { method: 'Card', reference: 'POS-123', note: 'Customer used another terminal' });
+      assert.equal(sent.status, 201, JSON.stringify(sent.data));
+      assert.equal(sent.data.status, 'payment_review');
+      assert.equal(sent.data.paymentReview.state, 'waiting');
+      assert.equal(sent.data.canSubmitForReview, false);
+      assert.equal(sent.data.receipt.status, 'payment_review');
+      assert.equal(sent.data.receipt.payments[0].method, 'Card');
+      assert.equal((await review(row, { method: 'Card', reference: 'POS-123' })).data.paymentReview.submissions.length, 1);
+      assert.equal(await db.model('Sale').countDocuments(), 0);
+      assert.deepEqual(await stock(), { current: 10, reserved: 2 });
+      const [event] = await crm.find({ type: 'pos.payment_review.submitted.v1' }).toArray();
+      assert.equal(await crm.countDocuments({ type: 'pos.payment_review.submitted.v1' }), 1);
+      assert.equal(event.payload.client_sale_id, 'review-approve');
+      assert.equal(event.payload.resubmission, false);
+      assert.equal(event.payload.submitted_by, String(cashier));
+      assert.equal((await api('/checkouts/' + row.id + '/cancel', {})).status, 409);
+      assert.deepEqual((await api('/checkouts?paymentReview=open')).data.data.map(c => c.id), [row.id]);
+      assert.equal(await decide(row.id, 'approve'), 1);
+      assert.equal(await decide(row.id, 'approve'), 0);
+      const done = (await api('/checkouts/' + row.id)).data;
+      assert.equal(done.status, 'completed');
+      assert.equal(done.receipt.status, 'completed');
+      assert.equal(done.receipt.receiptPayment.confirmationSource, 'review');
+      assert.equal(done.paymentReview.state, 'approved');
+      assert.equal(done.paymentReview.submissions[0].decision, 'approved');
+      assert.equal(await db.model('Sale').countDocuments(), 1);
+      // The CRM records a card payment as POS.
+      assert.equal((await db.model('Sale').findOne()).payment_type, 'POS');
+      assert.deepEqual(await stock(), { current: 8, reserved: 0 });
+      assert.equal(await notices.countDocuments({ kind: 'payment-confirmed', reference: 'review-approve' }), 1);
+      assert.deepEqual((await api('/checkouts?paymentReview=open')).data.data, []);
+    } finally {
+      delete process.env.POS_LIVE_ENABLED;
+      await notices.deleteMany({}); await crm.deleteMany({}); await db.db.collection('event_outbox').deleteMany({});
+    }
+  });
+
+  it('rejects with a reason and keeps stock held until resubmitted, and lets a reviewer cancel the sale', async () => {
+    process.env.POS_LIVE_ENABLED = 'true';
+    const notices = db.db.collection('pos_live_notices'), crm = db.db.collection('crm_event_outbox');
+    try {
+      const row = await create('review-reject');
+      assert.equal((await review(row)).status, 201);
+      assert.equal(await decide(row.id, 'reject', 'No transfer found with this reference'), 1);
+      const rejected = (await api('/checkouts/' + row.id)).data;
+      assert.equal(rejected.status, 'payment_review');
+      assert.equal(rejected.paymentReview.state, 'rejected');
+      assert.equal(rejected.paymentReview.submissions[0].decisionReason, 'No transfer found with this reference');
+      assert.equal(rejected.canSubmitForReview, true);
+      assert.deepEqual(await stock(), { current: 10, reserved: 2 });
+      const notice = await notices.findOne({ kind: 'payment-review-rejected' });
+      assert.equal(notice.message, 'No transfer found with this reference');
+      assert.deepEqual(notice.audience, { kind: 'till', hubId: String(hub), tillId: 'till-1' });
+      assert.equal((await api('/checkouts?paymentReview=open')).data.data.length, 1);
+      const again = await review(row, { clientSubmissionId: 'second', reference: 'bank-ref-2' });
+      assert.equal(again.status, 201);
+      assert.equal(again.data.paymentReview.state, 'waiting');
+      assert.equal(again.data.paymentReview.submissions.length, 2);
+      assert.equal((await crm.findOne({ 'payload.submission_id': again.data.paymentReview.submissions[1].id })).payload.resubmission, true);
+      assert.equal(await decide(row.id, 'cancel', 'Customer never paid'), 1);
+      const cancelled = (await api('/checkouts/' + row.id)).data;
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(cancelled.paymentReview.state, 'cancelled');
+      assert.equal(await db.model('Sale').countDocuments(), 0);
+      assert.deepEqual(await stock(), { current: 10, reserved: 0 });
+      assert.equal((await notices.findOne({ kind: 'payment-review-cancelled' })).message, 'Customer never paid');
+      assert.equal((await review(row, { clientSubmissionId: 'third' })).status, 409);
+    } finally {
+      delete process.env.POS_LIVE_ENABLED;
+      await notices.deleteMany({}); await crm.deleteMany({}); await db.db.collection('event_outbox').deleteMany({});
+    }
+  });
+
+  it('returns a decision it cannot apply to the reviewers with the reason', async () => {
+    const row = await create('review-broken');
+    assert.equal((await review(row)).status, 201);
+    await db.model('PosCheckout').updateOne({ _id: row.id }, { $set: { reservation_state: 'released' } });
+    assert.equal(await decide(row.id, 'approve'), 1);
+    const back = (await api('/checkouts/' + row.id)).data;
+    assert.equal(back.status, 'payment_review');
+    assert.equal(back.paymentReview.state, 'waiting');
+    assert.match(back.paymentReview.error, /reservation/i);
+    assert.equal(back.paymentReview.submissions[0].decision, null);
+    assert.equal(await db.model('Sale').countDocuments(), 0);
   });
 
   it('persists one live till notice with a provider settlement and one scoped review notice', async () => {

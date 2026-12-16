@@ -117,6 +117,15 @@ describe('POS push config and payload', () => {
       tag: 'payment-confirmed:SALE 1',
     });
   });
+
+  it('shows a payment review rejection with its reason and opens the sale to resend', () => {
+    const base = { _id: new Types.ObjectId(), createdAt: new Date(), sourceKey: 's', reference: 'SALE-2',
+      audience: { kind: 'till' as const, hubId: 'h', tillId: 't' } };
+    const rejected = JSON.parse(pushPayload({ ...base, kind: 'payment-review-rejected', title: 'Payment rejected', message: 'No transfer found' }));
+    expect(rejected).toMatchObject({ url: '/history?review=SALE-2', body: 'Ref SALE-2 · No transfer found' });
+    const cancelled = JSON.parse(pushPayload({ ...base, kind: 'payment-review-cancelled', title: 'Sale cancelled', message: 'Never paid' }));
+    expect(cancelled).toMatchObject({ url: '/history', body: 'Ref SALE-2 · Never paid' });
+  });
 });
 
 type Row = Record<string, any>;

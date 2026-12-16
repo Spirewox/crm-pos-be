@@ -91,6 +91,7 @@ const publicNotice = (notice: LiveNotice) => ({
   kind: notice.kind,
   title: notice.title,
   reference: notice.reference,
+  message: notice.message,
   createdAt: notice.createdAt,
 });
 

@@ -7,13 +7,15 @@ export const PosCheckoutSchema = new Schema({
   cashier: { type: Schema.Types.ObjectId, ref: 'User', required: true }, cashier_name: String,
   customer: { type: Schema.Types.ObjectId, ref: 'Customer', required: true }, customer_name: String,
   credit: { type: Schema.Types.ObjectId, ref: 'CreditRecord' }, sale_id: { type: Schema.Types.ObjectId, ref: 'Sale' },
-  status: { type: String, enum: ['awaiting', 'completed', 'cancelled', 'review'], default: 'awaiting' },
+  status: { type: String, enum: ['awaiting', 'completed', 'cancelled', 'review', 'payment_review'], default: 'awaiting' },
   mode: { type: String, enum: ['full_payment', 'partial_credit', 'full_credit'], required: true },
   total_kobo: Number, due_kobo: Number, credit_kobo: Number, due_date: Date,
   reservation_state: { type: String, enum: ['held', 'consumed', 'released', 'none'] },
   snapshot: Schema.Types.Mixed, allocations: Schema.Types.Mixed, sale_payload: Schema.Types.Mixed,
   settled_attempt: String, receipt: Schema.Types.Mixed, confirmed_at: Date, confirmation_source: String,
   manual: Schema.Types.Mixed, review_reason: String,
+  // Card/transfer payments sent for review in the CRM; see docs/payment-review.md.
+  payment_review: Schema.Types.Mixed,
   transfer_grace_until: Date, transfer_remind_at: Date,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });
@@ -21,6 +23,10 @@ PosCheckoutSchema.index({ transfer_grace_until: 1 }, { sparse: true });
 PosCheckoutSchema.index({ hub: 1, transfer_remind_at: 1 });
 // Tills catch up on payments completed while they were offline (GET /pos/checkouts?completedSince=).
 PosCheckoutSchema.index({ hub: 1, status: 1, confirmed_at: 1 });
+// Payment reviews: the worker finds decisions to apply; tills and the CRM list open reviews.
+PosCheckoutSchema.index({ 'payment_review.state': 1, hub: 1 }, { sparse: true });
+// The CRM's payment review list: by location and state, oldest first.
+PosCheckoutSchema.index({ hub: 1, 'payment_review.state': 1, 'payment_review.opened_at': 1 }, { sparse: true });
 
 export const PosPaymentAttemptSchema = new Schema({
   checkout: { type: Schema.Types.ObjectId, ref: 'PosCheckout', required: true, index: true },

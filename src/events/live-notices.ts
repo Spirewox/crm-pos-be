@@ -11,9 +11,11 @@ type NoticeInput = {
   sourceKey: string;
   title: string;
   reference?: string;
+  /** Extra text for the till, such as why a payment review was rejected. */
+  message?: string;
 } & (
   | {
-      kind: 'payment-confirmed';
+      kind: 'payment-confirmed' | 'payment-review-rejected' | 'payment-review-cancelled';
       audience: Extract<NoticeAudience, { kind: 'till' }>;
     }
   | {

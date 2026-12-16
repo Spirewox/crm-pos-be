@@ -91,6 +91,10 @@ export function parseSubscription(body: unknown): SubscriptionInput | null {
 export function noticeLink(notice: Pick<LiveNotice, 'kind' | 'reference'>) {
   if (notice.kind === 'payment-confirmed' && notice.reference)
     return `/history/${encodeURIComponent(notice.reference)}`;
+  // The till opens the rejected sale so the cashier can send the payment again.
+  if (notice.kind === 'payment-review-rejected' && notice.reference)
+    return `/history?review=${encodeURIComponent(notice.reference)}`;
+  if (notice.kind === 'payment-review-cancelled') return '/history';
   if (notice.kind === 'payment-review') return '/history';
   return '/sell';
 }
@@ -101,7 +105,10 @@ export function noticeContent(notice: LiveNotice) {
     id: String(notice._id),
     kind: notice.kind,
     title: notice.title.slice(0, 120),
-    body: notice.reference ? `Ref ${notice.reference}`.slice(0, 200) : '',
+    body: [notice.reference ? `Ref ${notice.reference}` : '', notice.message || '']
+      .filter(Boolean)
+      .join(' · ')
+      .slice(0, 200),
     url: noticeLink(notice),
     tag: notice.reference
       ? `${notice.kind}:${notice.reference}`.slice(0, 120)
