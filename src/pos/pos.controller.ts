@@ -40,7 +40,7 @@ export class PosController {
   @Post('staff')
   createStaff(
     @PosUser() user: PosJwtPayload,
-    @Body() body: { full_name?: string; phone?: string; email?: string; pin?: string },
+    @Body() body: { full_name?: string; phone?: string; email?: string; pin?: string; username?: string },
   ) {
     return this.posService.createCashier(user, body);
   }

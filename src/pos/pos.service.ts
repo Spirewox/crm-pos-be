@@ -350,9 +350,32 @@ export class PosService implements OnModuleDestroy {
     );
   }
 
+  /**
+   * The username a new cashier signs in with. A requested one is checked and must be free;
+   * otherwise their name ("Ade Bola" -> "ade.bola"), then "ade.bola2", "ade.bola3", ...
+   */
+  private async cashierUsername(name: string, requested?: string) {
+    const taken = async (candidate: string) =>
+      Boolean(await this.userModel.exists({ $or: [{ username: candidate }, { email: candidate }] }));
+    if (requested) {
+      const username = requested.trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9._]{1,29}$/.test(username)) {
+        throw new BadRequestException('Username must be 2 to 30 letters, numbers, dots or underscores, starting with a letter or number');
+      }
+      if (await taken(username)) throw new BadRequestException(`The username "${username}" is taken. Choose another.`);
+      return username;
+    }
+    const base = this.slugName(name);
+    for (let n = 1; n < 100; n++) {
+      const candidate = n === 1 ? base : `${base}${n}`;
+      if (!(await taken(candidate))) return candidate;
+    }
+    return `${base}.${Math.random().toString(36).slice(2, 8)}`;
+  }
+
   async createCashier(
     actor: PosJwtPayload,
-    dto: { full_name?: string; phone?: string; email?: string; pin?: string },
+    dto: { full_name?: string; phone?: string; email?: string; pin?: string; username?: string },
   ) {
     this.assertManager(actor);
     const name = String(dto.full_name || '').trim();
@@ -370,8 +393,9 @@ export class PosService implements OnModuleDestroy {
     const cashierRole = await this.roleModel.findOne({ name: 'cashier' });
     if (!cashierRole) throw new BadRequestException('Cashier role is not configured');
 
+    const username = await this.cashierUsername(name, String(dto.username || '').trim() || undefined);
     const suffix = Math.random().toString(36).slice(2, 8);
-    const email = (dto.email || `cashier.${this.slugName(name)}.${suffix}@pos.local`)
+    const email = (dto.email || `cashier.${username}.${suffix}@pos.local`)
       .toLowerCase()
       .trim();
     const existing = await this.userModel.findOne({ email });
@@ -380,16 +404,20 @@ export class PosService implements OnModuleDestroy {
     const created = await this.userModel.create({
       full_name: name,
       email,
-      username: `${this.slugName(name)}.${suffix}`,
+      username,
       phone,
       role: cashierRole._id,
       hub: oid(actor.hubId, 'hubId'),
       password: await bcrypt.hash(Math.random().toString(36).slice(-12), 10),
       pin_hash: await bcrypt.hash(pin, 10),
       is_active: true,
-    } as any);
+    } as any).catch((err: { code?: number }) => {
+      // Someone took the same username a moment earlier (usernames are unique).
+      if (err?.code === 11000) throw new BadRequestException(`The username "${username}" is taken. Choose another.`);
+      throw err;
+    });
 
-    return { staff: this.toStaff(created, 'cashier', actor.hubId), pin };
+    return { staff: this.toStaff(created, 'cashier', actor.hubId), pin, username };
   }
 
   async resetCashierPin(actor: PosJwtPayload, staffId: string) {
@@ -407,7 +435,7 @@ export class PosService implements OnModuleDestroy {
     const pin = this.generatePosPin();
     user.pin_hash = await bcrypt.hash(pin, 10);
     await user.save();
-    return { staff: this.toStaff(user, 'cashier', actor.hubId), pin };
+    return { staff: this.toStaff(user, 'cashier', actor.hubId), pin, username: user.username ?? null };
   }
 
   private assertPinRateLimit(key: string) {
