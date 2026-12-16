@@ -30,6 +30,10 @@ describe('location till numbering', () => {
   it('gives a new number when its old one was taken while it was revoked', async () => {
     expect(await setup(['Till 1', 'Till 3']).tillLabel('lagos', { hub: 'lagos', label: 'Till 3', device_id: 'a' })).toBe('Till 2');
   });
+  it('counts two-digit numbers', async () => {
+    const labels = Array.from({ length: 10 }, (_, i) => `Till ${i + 1}`);
+    expect(await setup(labels).tillLabel('lagos', null)).toBe('Till 11');
+  });
   it('gives a new number when moving to another location', async () => {
     expect(await setup(['Till 1']).tillLabel('lagos', { hub: 'abuja', label: 'Till 1', device_id: 'a' })).toBe('Till 2');
   });

@@ -30,6 +30,8 @@ import {
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_TTL_MS = 60 * 60 * 1000;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+/** Ids tills made for themselves before the backend issued them ("dev-" plus 8 characters). */
+export const isLegacyDeviceId = (id: string) => /^dev-/.test(id);
 
 type DeviceDoc = {
   _id: Types.ObjectId;
@@ -82,8 +84,8 @@ export class PosPasskeyService {
     const others = await this.deviceModel
       .find({ hub, revoked: { $ne: true }, ...(existing ? { device_id: { $ne: existing.device_id } } : {}) }, null, { session })
       .lean();
-    const taken = new Set(others.map((device) => /^Till ([1-9]d*)$/.exec(device.label || '')?.[1]).filter(Boolean).map(Number));
-    const kept = existing && String(existing.hub) === String(hub) ? /^Till ([1-9]d*)$/.exec(existing.label || '')?.[1] : undefined;
+    const taken = new Set(others.map((device) => /^Till ([1-9]\d*)$/.exec(device.label || '')?.[1]).filter(Boolean).map(Number));
+    const kept = existing && String(existing.hub) === String(hub) ? /^Till ([1-9]\d*)$/.exec(existing.label || '')?.[1] : undefined;
     if (kept && !taken.has(Number(kept))) return existing!.label!;
     let number = 1;
     while (taken.has(number)) number++;
@@ -166,27 +168,33 @@ export class PosPasskeyService {
     return row;
   }
 
-  private async saveChallenge(deviceId: string, kind: 'registration' | 'authentication', challenge: string) {
+  private async saveChallenge(deviceId: string, kind: 'registration' | 'authentication', challenge: string, replaces?: string) {
     const expires_at = new Date(Date.now() + CHALLENGE_TTL_MS);
     await this.challengeModel.findOneAndUpdate(
       { device_id: deviceId, kind },
-      { $set: { challenge, expires_at } },
+      replaces ? { $set: { challenge, expires_at, replaces } } : { $set: { challenge, expires_at }, $unset: { replaces: '' } },
       { upsert: true },
     );
   }
 
   private async takeChallenge(deviceId: string, kind: 'registration' | 'authentication') {
+    return (await this.takeChallengeRow(deviceId, kind)).challenge;
+  }
+
+  private async takeChallengeRow(deviceId: string, kind: 'registration' | 'authentication') {
     const row = await this.challengeModel.findOneAndDelete({ device_id: deviceId, kind });
     if (!row || new Date(row.expires_at).getTime() < Date.now()) {
       throw new ForbiddenException('The till unlock expired. Try again.');
     }
-    return String(row.challenge);
+    return { challenge: String(row.challenge), replaces: row.replaces ? String(row.replaces) : undefined };
   }
 
   /**
    * Starts registration. With `issueId`, the backend chooses the till's id: a till that is
    * already on record (re-registering after a revoke) keeps its id so its history stays linked;
    * any other till gets a new one. The till must use the returned `deviceId` from here on.
+   * A till still on an old locally made `dev-` id always gets a new one, since every sale
+   * reference starts with the till id; its old record is retired when the registration completes.
    * Without `issueId` (older app versions) the till's own id is used, as before.
    */
   async registrationOptions(deviceId: string, code: string, issueId = false) {
@@ -194,11 +202,12 @@ export class PosPasskeyService {
     if (!requested && !issueId) throw new BadRequestException('deviceId is required');
     const row = await this.liveCode(code);
     const known = requested ? await this.deviceModel.findOne({ device_id: requested }).lean() : null;
-    const id = known || !issueId ? requested : await this.newDeviceId();
-    const existing = known;
-    if (existing && !existing.revoked && String(existing.hub) !== String(row.hub)) {
+    if (known && !known.revoked && String(known.hub) !== String(row.hub)) {
       throw new ForbiddenException('This till is already registered to another location');
     }
+    const legacy = issueId && isLegacyDeviceId(requested);
+    const id = (known && !legacy) || !issueId ? requested : await this.newDeviceId();
+    const replaces = legacy && known ? requested : undefined;
     const options = await generateRegistrationOptions({
       rpName: 'SalesOS POS',
       rpID: this.rpID(),
@@ -215,7 +224,7 @@ export class PosPasskeyService {
       preferredAuthenticatorType: 'localDevice',
       timeout: 60000,
     });
-    await this.saveChallenge(id, 'registration', options.challenge);
+    await this.saveChallenge(id, 'registration', options.challenge, replaces);
     return { options, deviceId: id };
   }
 
@@ -243,7 +252,7 @@ export class PosPasskeyService {
       throw new BadRequestException('A passkey or device key is required');
     }
     const row = await this.liveCode(input.code);
-    const expectedChallenge = await this.takeChallenge(id, 'registration');
+    const { challenge: expectedChallenge, replaces } = await this.takeChallengeRow(id, 'registration');
     const key = input.deviceKey
       ? this.verifyDeviceKeyRegistration(id, expectedChallenge, input.deviceKey)
       : await this.verifyPasskeyRegistration(
@@ -257,9 +266,17 @@ export class PosPasskeyService {
     }
     const claimed = await this.claimCode(input.code);
     const doc = await this.withTillLock(claimed.hub, async (session) => {
+      // The old record of a till that was given a new id: retired first, so its number is free.
+      const retired = replaces && replaces !== id
+        ? await this.deviceModel.findOneAndUpdate(
+          { device_id: replaces, hub: claimed.hub },
+          { $set: { revoked: true, replaced_by: id } },
+          { returnDocument: 'before', session },
+        ).lean()
+        : null;
       const fields = {
         hub: claimed.hub,
-        label: await this.tillLabel(claimed.hub, existing, session),
+        label: await this.tillLabel(claimed.hub, existing ?? (retired ? { ...retired, device_id: id } : null), session),
         last_seen: now,
         ...key,
         revoked: false,

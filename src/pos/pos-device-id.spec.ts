@@ -21,12 +21,20 @@ describe('till ids issued by the backend', () => {
     const out = await service.registrationOptions('dev-local123', 'CODE', true);
     expect(out.deviceId).toMatch(/^[a-z2-9]{8}$/);
     expect(out.deviceId).not.toBe('dev-local123');
-    expect(service.saveChallenge).toHaveBeenCalledWith(out.deviceId, 'registration', 'challenge');
+    expect(service.saveChallenge).toHaveBeenCalledWith(out.deviceId, 'registration', 'challenge', undefined);
   });
 
   it('keeps the id of a till already on record, so its history stays linked', async () => {
+    const service = setup({ k7m2p9qr: { hub: 'lagos', revoked: true } });
+    expect((await service.registrationOptions('k7m2p9qr', 'CODE', true)).deviceId).toBe('k7m2p9qr');
+    expect(service.saveChallenge).toHaveBeenCalledWith('k7m2p9qr', 'registration', 'challenge', undefined);
+  });
+
+  it('gives a till on an old dev- id a new id and remembers which record it replaces', async () => {
     const service = setup({ 'dev-f73zpcjp': { hub: 'lagos', revoked: true } });
-    expect((await service.registrationOptions('dev-f73zpcjp', 'CODE', true)).deviceId).toBe('dev-f73zpcjp');
+    const out = await service.registrationOptions('dev-f73zpcjp', 'CODE', true);
+    expect(out.deviceId).toMatch(/^[a-z2-9]{8}$/);
+    expect(service.saveChallenge).toHaveBeenCalledWith(out.deviceId, 'registration', 'challenge', 'dev-f73zpcjp');
   });
 
   it('issues an id when the till sends none', async () => {

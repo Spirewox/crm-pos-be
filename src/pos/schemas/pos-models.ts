@@ -74,6 +74,8 @@ export const PosDeviceSchema = new Schema(
     credential_backed_up: Boolean,
     // 'device-key' (Android app, see pos/device-key.ts) or 'passkey'; unset on older passkey rows.
     key_type: String,
+    // Set when a till with an old local id registered again and was given a new id.
+    replaced_by: String,
   },
   { collection: 'pos_devices', timestamps: true },
 );
@@ -96,6 +98,8 @@ export const PosWebauthnChallengeSchema = new Schema(
     kind: { type: String, enum: ['registration', 'authentication'], required: true },
     challenge: { type: String, required: true },
     expires_at: { type: Date, required: true },
+    // Registration only: the old local id this registration replaces (see registrationOptions).
+    replaces: String,
   },
   { collection: 'pos_webauthn_challenges', timestamps: true },
 );
