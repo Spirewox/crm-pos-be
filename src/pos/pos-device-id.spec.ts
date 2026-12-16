@@ -37,6 +37,15 @@ describe('till ids issued by the backend', () => {
     expect(service.saveChallenge).toHaveBeenCalledWith(out.deviceId, 'registration', 'challenge', 'dev-f73zpcjp');
   });
 
+  it('never issues the rest of an old dev- id, which that till uses in its sale references', async () => {
+    const service = setup();
+    service.deviceModel.exists = jest.fn(async () => null);
+    await service.registrationOptions('', 'CODE', true);
+    const [filter] = service.deviceModel.exists.mock.calls[0];
+    const [id, legacy] = filter.device_id.$in;
+    expect(legacy).toBe(`dev-${id}`);
+  });
+
   it('issues an id when the till sends none', async () => {
     expect((await setup().registrationOptions('', 'CODE', true)).deviceId).toMatch(/^[a-z2-9]{8}$/);
   });

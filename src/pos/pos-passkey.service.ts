@@ -233,7 +233,8 @@ export class PosPasskeyService {
     const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
     for (let attempt = 0; attempt < 5; attempt++) {
       const id = Array.from(randomBytes(8), (byte) => alphabet[byte % alphabet.length]).join('');
-      if (!(await this.deviceModel.exists({ device_id: id }))) return id;
+      // Old "dev-" tills use the rest of their id as their sale reference prefix, so that is taken too.
+      if (!(await this.deviceModel.exists({ device_id: { $in: [id, `dev-${id}`] } }))) return id;
     }
     throw new ServiceUnavailableException('Could not choose a till id. Try again.');
   }
