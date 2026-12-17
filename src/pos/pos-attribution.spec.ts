@@ -1,8 +1,9 @@
-jest.mock('@nestjs/mongoose', () => ({ InjectModel: () => () => undefined }));
+jest.mock('@nestjs/mongoose', () => ({ InjectModel: () => () => undefined, InjectConnection: () => () => undefined }));
 jest.mock('@nestjs/jwt', () => ({ JwtService: class {} }));
 jest.mock('./pos-passkey.service', () => ({ PosPasskeyService: class {} }));
 
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, GoneException } from '@nestjs/common';
+import { PosController } from './pos.controller';
 import { PosService } from './pos.service';
 import type { PosJwtPayload } from './pos-auth';
 
@@ -94,30 +95,14 @@ describe('authenticated till attribution', () => {
     expect(state.saleModel.create).not.toHaveBeenCalled();
   });
 
-  it('attributes refunds and voids to the validated originating session device', async () => {
-    const original = { hub, agent: user.sub, amount: 123.45, items: [], save: jest.fn() };
-    state.saleModel.findOne.mockImplementation((query) =>
-      query.client_sale_id === 'original'
-        ? Promise.resolve(original)
-        : { lean: async () => null },
-    );
-    const refund = await service.refundSale(user, 'original', {
-      reversalId: 'refund-1',
-    });
-    expect(refund.data).toMatchObject({
-      device_id: 'till-A',
-      amount: -123.45,
-      reversal_kind: 'refund',
-      reversal_of: 'original',
-    });
-    const voided = await service.voidSale(user, 'original', {
-      reversalId: 'void-1',
-    });
-    expect(voided.data).toMatchObject({
-      device_id: 'till-A',
-      status: 'Voided',
-      reversal_kind: 'void',
-    });
-    expect(original.save).toHaveBeenCalledTimes(1);
+});
+
+describe('refunds and voids from a till', () => {
+  // Refunds and voids are done in the CRM only; older tills still send them.
+  const controller = Object.create(PosController.prototype) as PosController;
+
+  it.each(['refundSale', 'voidSale'] as const)('%s is refused and points to the CRM', (action) => {
+    expect(() => controller[action]()).toThrow(GoneException);
+    expect(() => controller[action]()).toThrow('Refunds and voids are done in the CRM');
   });
 });

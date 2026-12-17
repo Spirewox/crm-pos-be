@@ -217,7 +217,7 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(detail.data.receipt.origin.deviceLabel, undefined);
     assert.equal(detail.data.sale_payload, undefined); assert.equal(detail.data.account_snapshot, undefined);
     assert.equal((await api(`/checkouts/${row.id}/confirm-received`, { amountKobo: row.dueKobo, actualMethod: 'Cash', account: 'drawer', reason: 'test', confirmed: true }, otherToken)).status, 403);
-    assert.equal((await api('/sales/shared-location/refund', { reversalId: 'forbidden-refund' }, otherToken)).status, 403);
+    assert.equal((await api('/sales/shared-location/refund', { reversalId: 'forbidden-refund' }, otherToken)).status, 410);
     const foreignHub = new Types.ObjectId();
     await db.model('Hub').create({ _id: foreignHub, hub_name: 'Other location', is_active: true });
     await db.model('User').updateOne({ _id: otherCashier }, { hub: foreignHub });
@@ -342,37 +342,37 @@ describe('customer checkout and payment recovery', () => {
     await webhook(results[0].attempts[0]); await service.tick();
     assert.equal((await api(`/checkouts/${first.id}`)).data.status, 'completed');
   });
-  it('preserves credit refund accounting and returns the same amounts on retry', async () => {
+  it('refuses refunds and voids from a till and leaves the sale, credit and stock alone', async () => {
     const checkout = await create('refund-credit', { paymentMode: 'partial_credit', upfrontKobo: 8000, dueDate: '2099-01-01' });
     await manual(checkout);
+    const before = await db.model('Sale').findOne({ client_sale_id: 'refund-credit' }).lean();
+    const owedBefore = (await db.model('CreditRecord').findById(before.credit_record)).amount_owed;
+    const stockBefore = (await db.model('Product').findById(product)).current_stock;
     const body = { reversalId: 'refund-one', total: -10000, lines: [{ productId: String(product), qty: 1, unitPrice: 10000, saleUnit: 'Units' }], payments: [{ method: 'Transfer', amount: -10000 }] };
-    const first = await api('/sales/refund-credit/refund', body);
-    assert.equal(first.status, 201, JSON.stringify(first.data));
-    assert.equal(first.data.creditBalanceKobo, 2000); assert.equal(first.data.refundPaidKobo, 0);
-    const retry = await api('/sales/refund-credit/refund', body);
-    assert.equal(retry.data.creditBalanceKobo, 2000); assert.equal(retry.data.refundPaidKobo, 0);
-    assert.equal(await db.model('Sale').countDocuments(), 2);
-    assert.equal((await db.model('Product').findById(product)).current_stock, 9);
+    for (const path of ['/sales/refund-credit/refund', '/sales/refund-credit/void']) {
+      const response = await api(path, body);
+      assert.equal(response.status, 410, JSON.stringify(response.data));
+      assert.equal(response.data.message, 'Refunds and voids are done in the CRM');
+    }
+    assert.equal(await db.model('Sale').countDocuments(), 1);
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'refund-credit' });
+    assert.equal(sale.status, before.status);
+    assert.equal((await db.model('CreditRecord').findById(sale.credit_record)).amount_owed, owedBefore);
+    assert.equal((await db.model('Product').findById(product)).current_stock, stockBefore);
     const history = await api('/transactions/refund-credit');
-    assert.equal(history.data.receipt.returnedQty[String(product)], 1);
+    assert.equal(history.data.actions.refund, false);
+    assert.equal(history.data.actions.void, false);
   });
-  it('publishes committed POS sales and one location change for a retried refund', async () => {
+  it('publishes committed POS sales', async () => {
     const events = db.db.collection('engagement_sale_events');
     process.env.ENGAGEMENT_EVENTS_ENABLED = 'true';
     try {
       const row = await attempt(await create('engagement-sale'));
       await webhook(row.attempts[0]);
       await service.tick();
-      const body = { reversalId: 'engagement-refund', total: -10000,
-        lines: [{ productId: String(product), qty: 1, unitPrice: 10000, saleUnit: 'Units' }],
-        payments: [{ method: 'Transfer', amount: -10000 }] };
-      assert.equal((await api('/sales/engagement-sale/refund', body)).status, 201);
-      assert.equal((await api('/sales/engagement-sale/refund', body)).status, 201);
       const rows = await events.find().sort({ _id: 1 }).toArray();
-      assert.equal(rows.length, 2);
+      assert.equal(rows.length, 1);
       assert.equal(String(rows[0].after.customerId), String(customer));
-      assert.equal(rows[1].after.customerId, null);
-      assert.equal(String(rows[1].after.hubId), String(hub));
     } finally {
       delete process.env.ENGAGEMENT_EVENTS_ENABLED;
       await events.deleteMany({});
@@ -464,7 +464,7 @@ describe('customer checkout and payment recovery', () => {
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
 
-  it('can snooze and void an automatically credited sale without consuming stock twice', async () => {
+  it('can snooze an automatically credited sale but leaves voiding it to the CRM', async () => {
     const row = await attempt(await create('expired-then-void'));
     await db.model('PosPaymentAttempt').updateOne({ _id: row.attempts[0].id }, { $set: { status: 'failed' } });
     await db.model('PosCheckout').updateOne({ _id: row.id }, { $set: { transfer_grace_until: new Date(0) } });
@@ -478,12 +478,11 @@ describe('customer checkout and payment recovery', () => {
     assert.equal((await claim()).data.data.id, row.id);
     assert.equal((await claim()).data.data, null);
     const path = '/checkouts/' + row.id + '/transfer-credit/resolve';
-    assert.equal((await api(path, { action: 'void' }, managerToken)).status, 201);
-    assert.equal((await api(path, { action: 'void' }, managerToken)).status, 201);
+    assert.equal((await api(path, { action: 'void' }, managerToken)).status, 400);
     const sale = await db.model('Sale').findOne({ client_sale_id: 'expired-then-void' });
-    assert.equal(sale.status, 'Voided');
-    assert.equal((await db.model('CreditRecord').findById(sale.credit_record)).status, 'Voided');
-    assert.equal((await db.model('Product').findById(product)).current_stock, 10);
+    assert.notEqual(sale.status, 'Voided');
+    assert.notEqual((await db.model('CreditRecord').findById(sale.credit_record)).status, 'Voided');
+    assert.equal((await db.model('Product').findById(product)).current_stock, 8);
   });
 
   it('keeps a transfer confirmed during the grace period as full payment', async () => {

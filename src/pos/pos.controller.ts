@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Inject, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, GoneException, Inject, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
@@ -9,6 +9,8 @@ import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
 import { CheckoutService } from './checkout.service';
 import { androidAppVersion } from './app-version';
+
+export const REVERSALS_IN_CRM = 'Refunds and voids are done in the CRM';
 
 @Controller('pos')
 export class PosController {
@@ -200,24 +202,18 @@ export class PosController {
     return this.posService.createSale(user, body);
   }
 
+  // Refunds and voids are done in the CRM only. Older tills still send them, so
+  // answer clearly instead of a bare 404.
   @UseGuards(PosJwtGuard)
   @Post('sales/:clientSaleId/refund')
-  refundSale(
-    @PosUser() user: PosJwtPayload,
-    @Param('clientSaleId') clientSaleId: string,
-    @Body() body: Record<string, unknown>,
-  ) {
-    return this.posService.refundSale(user, clientSaleId, body);
+  refundSale(): never {
+    throw new GoneException(REVERSALS_IN_CRM);
   }
 
   @UseGuards(PosJwtGuard)
   @Post('sales/:clientSaleId/void')
-  voidSale(
-    @PosUser() user: PosJwtPayload,
-    @Param('clientSaleId') clientSaleId: string,
-    @Body() body: Record<string, unknown>,
-  ) {
-    return this.posService.voidSale(user, clientSaleId, body);
+  voidSale(): never {
+    throw new GoneException(REVERSALS_IN_CRM);
   }
 
   @UseGuards(PosJwtGuard)

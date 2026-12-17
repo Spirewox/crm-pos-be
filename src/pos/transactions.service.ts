@@ -477,16 +477,9 @@ export class TransactionsService {
       actions: {
         viewReceipt: Boolean(receipt),
         printReceipt: Boolean(receipt),
-        refund:
-          Boolean(row.client_sale_id && receipt) &&
-          row.kind !== 'repayment' &&
-          entry.status === 'completed' &&
-          canManage,
-        void:
-          Boolean(row.client_sale_id && receipt) &&
-          row.kind !== 'repayment' &&
-          entry.status === 'completed' &&
-          user.role === 'manager',
+        // Refunds and voids are done in the CRM; false hides them on tills not yet updated.
+        refund: false,
+        void: false,
       },
     };
   }

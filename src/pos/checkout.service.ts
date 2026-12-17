@@ -810,7 +810,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       const row = await this.lock(checkout._id);
       if (row.confirmation_source !== 'transfer_expiry' || !row.credit) throw new ConflictException('Checkout is not transfer credit');
       if (input.action === 'void') {
-        await this.pos.voidSale(user, row.client_sale_id, { reversalId: 'transfer-void-' + id, customerName: row.customer_name });
+        throw new BadRequestException('Void this sale in the CRM');
       } else if (input.action === 'confirm') {
         if (input.confirmed !== true || !String(input.account || '').trim() || !String(input.externalReference || '').trim()) {
           throw new BadRequestException('Verify the transfer and enter its account and receipt reference');
@@ -824,7 +824,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           clientSubmissionId: 'transfer-repayment-' + id, method: 'Transfer', amountKobo: row.total_kobo,
           reference: input.externalReference, note: `Account: ${String(input.account).trim()}. Transfer found after the terminal request expired.`,
         });
-      } else throw new BadRequestException('Choose confirm or void');
+      } else throw new BadRequestException('Confirm the transfer, or void the sale in the CRM');
       row.transfer_remind_at = undefined;
       await row.save();
       return { ok: true };

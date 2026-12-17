@@ -763,7 +763,19 @@ export class PosService implements OnModuleDestroy {
   }
 
   private async openBatches(product: ProductDoc, stockLogs?: any[]) {
-    const rows = await this.computeRemainingBatches(product._id, stockLogs);
+    const logs = stockLogs ?? await this.stockLogModel
+      .find({ item: product._id })
+      .sort({ date: 1, createdAt: 1, _id: 1 })
+      .lean();
+    // Like the CRM, a batch is only as full as its saved balance: replaying old
+    // mislabelled logs can show stock that is no longer on the shelf.
+    const saved = new Map<string, number>();
+    for (const log of logs as any[]) {
+      const code = normalizeBatchNumber(log.batch_number);
+      if (!code || log.quantity_remaining == null) continue;
+      saved.set(code, (saved.get(code) || 0) + Math.max(0, Number(log.quantity_remaining) || 0));
+    }
+    const rows = await this.computeRemainingBatches(product._id, logs);
     const grouped = new Map<string, {
       batchNumber: string;
       quantityRemaining: number;
@@ -789,6 +801,12 @@ export class PosService implements OnModuleDestroy {
         current.cartonPrice = row.cartonPrice || current.cartonPrice;
         current.cartonWeight = row.cartonWeight || current.cartonWeight;
       }
+    }
+    for (const batch of grouped.values()) {
+      // A batch with no saved balance at all (very old data) keeps its replayed quantity.
+      if (!saved.has(batch.batchNumber)) continue;
+      batch.quantityRemaining = Math.min(batch.quantityRemaining, saved.get(batch.batchNumber) || 0);
+      if (!(batch.quantityRemaining > 0)) grouped.delete(batch.batchNumber);
     }
     return [...grouped.values()].map((batch) => ({
       batchNumber: batch.batchNumber,
@@ -933,7 +951,7 @@ export class PosService implements OnModuleDestroy {
 
   private async writeStockLog(input: {
     product: ProductDoc;
-    type: 'SALE' | 'RETURN';
+    type: 'SALE';
     quantity: number;
     unitCost?: number;
     unitPrice?: number;
@@ -985,7 +1003,7 @@ export class PosService implements OnModuleDestroy {
       batchNumber: batch,
       notes: 'POS sale',
     });
-    await this.syncSavedBatchBalances(product._id, batch);
+    await this.syncSavedBatchBalances(product._id, batch, -qty);
     const fresh = await this.productModel.findById(product._id);
     const next = (Number(fresh?.current_stock) || 0) - qty;
     if (next < 0) throw new BadRequestException('Not enough available stock');
@@ -995,43 +1013,25 @@ export class PosService implements OnModuleDestroy {
     );
   }
 
-  private async syncSavedBatchBalances(productId: Types.ObjectId, batchNumber: string) {
+  /**
+   * Move the batch's saved balance by `change`. The replay only caps it: old
+   * mislabelled logs can make the replay show stock that is not on the shelf.
+   */
+  private async syncSavedBatchBalances(productId: Types.ObjectId, batchNumber: string, change: number) {
     const replay = await this.computeRemainingBatches(productId);
-    let remaining = replay.filter(row => row.batchNumber === batchNumber).reduce((sum, row) => sum + row.quantityRemaining, 0);
+    const replayed = replay.filter(row => row.batchNumber === batchNumber).reduce((sum, row) => sum + row.quantityRemaining, 0);
     const rows = await this.stockLogModel.find({ item: productId, batch_number: batchNumber, quantity: { $gt: 0 }, type: { $in: ['PURCHASE', 'RETURN', 'TRANSFER', 'ADJUSTMENT'] } }).sort({ date: 1, createdAt: 1, _id: 1 });
+    // A batch with no saved balance yet (very old data) starts from the replay, as before.
+    const hasSaved = rows.some((row: any) => row.quantity_remaining != null);
+    const savedBefore = rows.reduce((sum: number, row: any) => sum + Math.max(0, Number(row.quantity_remaining) || 0), 0);
+    const target = hasSaved ? Math.min(replayed, savedBefore + change) : replayed;
+    let remaining = Math.max(0, Math.round(target * 1000) / 1000);
     // Assign the remaining balance to the newest receipt first: the oldest was consumed first.
     for (const row of [...rows].reverse()) {
       const next = Math.min(Math.max(0, Number(row.quantity) || 0), remaining);
       remaining -= next;
       await this.stockLogModel.updateOne({ _id: row._id }, { $set: { quantity_remaining: next } });
     }
-  }
-
-  private async restoreProductStock(
-    product: ProductDoc,
-    qty: number,
-    unitPrice: number,
-    saleId: string,
-    agentId: string,
-    batchNumber?: string,
-  ) {
-    await this.writeStockLog({
-      product,
-      type: 'RETURN',
-      quantity: Math.abs(qty),
-      unitCost: product.avg_unit_cost || 0,
-      unitPrice,
-      referenceId: saleId,
-      agentId,
-      batchNumber,
-      notes: 'POS reversal',
-    });
-    if (batchNumber) await this.syncSavedBatchBalances(product._id, batchNumber);
-    const next = (Number(product.current_stock) || 0) + Math.abs(qty);
-    await this.productModel.updateOne(
-      { _id: product._id },
-      { $set: { current_stock: next, last_stock_update: new Date() } },
-    );
   }
 
   private paymentType(method?: string) {
@@ -1291,142 +1291,6 @@ export class PosService implements OnModuleDestroy {
     }
 
     return { data: created };
-  }
-
-  private async createReversal(user: PosJwtPayload, originalClientId: string, payload: Record<string, any>, kind: 'refund' | 'void') {
-    return this.inventoryTransaction(() => this.createReversalInTransaction(user, originalClientId, payload, kind));
-  }
-
-  private async createReversalInTransaction(
-    user: PosJwtPayload,
-    originalClientId: string,
-    payload: Record<string, any>,
-    kind: 'refund' | 'void',
-  ) {
-    const hubId = this.assertJwtHub(user, payload.hubId || user.hubId);
-    if (!user.deviceId || (payload.deviceId && payload.deviceId !== user.deviceId)) {
-      throw new ForbiddenException('Session is scoped to another till');
-    }
-    await this.requireBoundDevice(user.deviceId, hubId);
-    const reversalId = String(payload.reversalId || payload.id || '').trim();
-    if (!reversalId) throw new BadRequestException('reversalId is required');
-
-    const existing = await this.saleModel.findOne({ client_sale_id: reversalId }).lean();
-    if (existing) {
-      if (String(existing.hub) !== hubId || (existing.device_id && existing.device_id !== user.deviceId)) {
-        throw new ForbiddenException('Transaction belongs to another location or till');
-      }
-      return { data: existing, idempotent: true,
-        creditBalanceKobo: (existing as any).credit_balance_kobo,
-        refundPaidKobo: (existing as any).credit_balance_kobo == null ? undefined : Math.round(Math.abs(existing.amount_paid || 0) * 100) };
-    }
-
-    const original = await this.saleModel.findOne({ client_sale_id: originalClientId });
-    if (!original) throw new NotFoundException('Original sale not found');
-    if (String(original.hub) !== hubId) {
-      throw new ForbiddenException('Sale belongs to another location');
-    }
-    if (user.role !== 'manager' && String(original.agent) !== user.sub) {
-      throw new ForbiddenException('You cannot change another cashier\'s transaction');
-    }
-
-    const sourceLines = payload.lines || payload.items || original.items || (original.item ? [original.item] : []);
-    const mappedItems = (sourceLines as SaleLineIn[]).map((line) => {
-      const qty = this.lineQty(line) || Number((line as any).quantity) || 0;
-      const unitPrice = this.lineUnitPriceNaira(line);
-      return {
-        product: line.productId && Types.ObjectId.isValid(line.productId)
-          ? oid(line.productId)
-          : (line as any).product,
-        product_name: line.name || line.product_name,
-        quantity: -Math.abs(qty),
-        unit: line.unit,
-        stock_quantity: -Math.abs(qty),
-        unit_cost: this.lineUnitCostNaira(line),
-        unit_price: unitPrice,
-        batch_number: (line as any).batch_number,
-      };
-    });
-
-    const amount = payload.total != null
-      ? koboToNaira(payload.total)
-      : -Math.abs(original.amount);
-    const firstPay = (payload.payments || [])[0];
-
-    let creditBalanceKobo: number | undefined, refundPaidKobo: number | undefined;
-    if ((original as any).credit_record) {
-      const credits = this.productModel.db.model('CreditRecord');
-      const credit = await credits.findOneAndUpdate({ _id: (original as any).credit_record }, { $inc: { __v: 1 } }, { returnDocument: 'after' });
-      if (!credit || credit.status === 'Voided') throw new ConflictException('Credit needs reconciliation in CRM');
-      const previous = await this.saleModel.find({ reversal_of: originalClientId }).lean();
-      const netKobo = Math.round((original.amount + previous.reduce((sum, sale) => sum + sale.amount, 0) - Math.abs(amount)) * 100);
-      if (netKobo < 0) throw new BadRequestException('Refund exceeds the remaining sale value');
-      const paidBefore = Math.round(((original as any).amount_paid || 0) * 100);
-      const repaid = Math.round((credit.original_amount - credit.amount_owed) * 100);
-      const newOriginal = Math.max(0, netKobo - paidBefore);
-      if (newOriginal < repaid) throw new ConflictException('Refund affects recorded credit repayments; reconcile this refund in CRM first');
-      creditBalanceKobo = newOriginal - repaid;
-      const debtReduction = Math.round(credit.amount_owed * 100) - creditBalanceKobo;
-      refundPaidKobo = Math.round(Math.abs(amount) * 100) - debtReduction;
-      credit.original_amount = newOriginal / 100; credit.amount_owed = creditBalanceKobo / 100;
-      credit.status = kind === 'void' ? 'Voided' : creditBalanceKobo === 0 ? 'Clear' : new Date(credit.due_date).getTime() < Date.now() ? 'Overdue' : 'Pending';
-      await credit.save();
-    }
-
-    if (kind === 'void') {
-      original.status = 'Voided';
-      await original.save();
-    }
-
-    const created = await this.saleModel.create({
-      customer: null,
-      customer_name: payload.customerName || 'Walk-in',
-      amount,
-      profit_amount: 0,
-      profit_margin: 0,
-      date: payload.createdAt ? new Date(payload.createdAt) : new Date(),
-      agent: oid(user.sub, 'cashier'),
-      agent_name: payload.cashierName || payload.refundedBy || 'Cashier',
-      hub: oid(hubId, 'hubId'),
-      status: kind === 'void' ? 'Voided' : 'Paid',
-      item: mappedItems[0] || null,
-      items: mappedItems,
-      notes: payload.refundReason || payload.reason || payload.note,
-      channel: 'POS',
-      payment_type: this.paymentType(firstPay?.method),
-      payment_mode: 'Full Payment',
-      amount_paid: refundPaidKobo == null ? amount : -refundPaidKobo / 100,
-      device_id: user.deviceId,
-      source: 'pos',
-      client_sale_id: reversalId,
-      reversal_of: originalClientId,
-      reversal_kind: kind,
-      credit_balance_kobo: creditBalanceKobo,
-    });
-
-    for (const line of mappedItems) {
-      if (!line.product) continue;
-      const product = await this.productModel.findById(line.product);
-      if (!product) continue;
-      await this.restoreProductStock(
-        product,
-        Math.abs(line.quantity),
-        line.unit_price || 0,
-        reversalId,
-        user.sub,
-        line.batch_number,
-      );
-    }
-
-    return { data: created, creditBalanceKobo, refundPaidKobo };
-  }
-
-  refundSale(user: PosJwtPayload, clientSaleId: string, payload: Record<string, any>) {
-    return this.createReversal(user, clientSaleId, payload, 'refund');
-  }
-
-  voidSale(user: PosJwtPayload, clientSaleId: string, payload: Record<string, any>) {
-    return this.createReversal(user, clientSaleId, payload, 'void');
   }
 
   async upsertShift(user: PosJwtPayload, payload: Record<string, any>) {

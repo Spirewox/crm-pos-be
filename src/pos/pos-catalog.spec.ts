@@ -69,6 +69,34 @@ describe('POS catalog pagination', () => {
     expect(set).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'EX', 5);
   });
 
+  describe('batches offered for sale', () => {
+    const log = (type: string, quantity: number, batch: string, date: string, remaining?: number) => ({
+      item: products[0]._id, type, quantity, batch_number: batch, date: new Date(date),
+      ...(remaining == null ? {} : { quantity_remaining: remaining }),
+    });
+    async function batchesFor(logs: unknown[]) {
+      stockLogs.mockImplementation(() => ({ sort: () => ({ lean: async () => logs }) }));
+      const { data } = await service.catalog(String(hub), 'till');
+      return (data[0].batches as Array<{ batchNumber: string; quantityRemaining: number }>)
+        .map(b => [b.batchNumber, b.quantityRemaining]);
+    }
+
+    it('never offers more of a batch than its saved balance', async () => {
+      // Panla, Alade: two August sales mislabelled 007 make the log replay think 007 has 11.6 Kg left,
+      // but its saved balance (what the CRM shows) is 0. Only batch 010 is really on the shelf.
+      expect(await batchesFor([
+        log('PURCHASE', 50, '001', '2026-08-21', 0),
+        log('SALE', -38.4, '001', '2026-08-22'),
+        log('SALE', -5.8, '007', '2026-08-26'),
+        log('SALE', -5.8, '007', '2026-08-27'),
+        log('PURCHASE', 62.35, '007', '2026-10-12', 0),
+        log('SALE', -50.75, '007', '2026-10-13'),
+        log('PURCHASE', 63.25, '010', '2026-11-26', 3.25),
+        log('SALE', -60, '010', '2026-12-17'),
+      ])).toEqual([['010', 3.25]]);
+    });
+  });
+
   it('validates binding before reading Redis and rejects invalid cursors', async () => {
     const get = jest.fn();
     Object.assign(service, { catalogRedis: { status: 'ready', get } });
