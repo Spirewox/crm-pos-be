@@ -21,19 +21,22 @@ export function checkoutConfiguration() {
     }
     if (account.clientIdEnv != null && (typeof account.clientIdEnv !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(account.clientIdEnv) || !process.env[account.clientIdEnv])) errors.push(`Missing credential: ${key}.clientIdEnv`);
   }
-  const assigned = new Set<string>();
+  // An incomplete till mapping (no terminal yet, unknown account) only switches
+  // Moniepoint off for that till; it must not disable every other till.
+  const assigned = new Set<string>(), usable: Record<string, TerminalMapping> = {}, skippedTerminals: string[] = [];
   for (const [device, mapping] of Object.entries(terminals)) {
     if (!mapping || typeof mapping.hubId !== 'string' || !/^[a-f0-9]{24}$/i.test(mapping.hubId) ||
       typeof mapping.terminalSerial !== 'string' || !mapping.terminalSerial.trim() || typeof mapping.accountKey !== 'string' ||
-      !accounts[mapping.accountKey]) { errors.push(`Invalid terminal mapping: ${device}`); continue; }
+      !accounts[mapping.accountKey]) { skippedTerminals.push(device); continue; }
     const identity = mapping.terminalSerial;
     if (assigned.has(identity)) errors.push(`Terminal assigned more than once: ${device}`);
     assigned.add(identity);
+    usable[device] = mapping;
   }
   const baseUrl = process.env.MONIEPOINT_API_BASE_URL || 'https://api.pos.moniepoint.com';
   try { const u = new URL(baseUrl); if (u.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(u.hostname)) throw new Error(); }
   catch { errors.push('Invalid MONIEPOINT_API_BASE_URL'); }
-  return { accounts, terminals, errors, baseUrl };
+  return { accounts, terminals: usable, skippedTerminals, errors, baseUrl };
 }
 
 export function settingMilliseconds(name: string, fallback: number) {

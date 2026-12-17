@@ -190,6 +190,17 @@ describe('customer checkout and payment recovery', () => {
       process.env.MONIEPOINT_TERMINALS_JSON = JSON.stringify({ 'till-1': { hubId: String(hub), accountKey: 'lagos', terminalSerial: 'SERIAL-1' } });
     }
   });
+  it('keeps Moniepoint on a configured till when another till has no terminal yet', async () => {
+    const working = { hubId: String(hub), accountKey: 'lagos', terminalSerial: 'SERIAL-1' };
+    process.env.MONIEPOINT_TERMINALS_JSON = JSON.stringify({ 'till-1': working, 'till-without-terminal': { hubId: String(hub), accountKey: 'not-set-up', terminalSerial: '' } });
+    try {
+      const moniepoint = (await api('/checkouts/options')).data.methods.find(method => method.id === 'moniepoint');
+      assert.equal(moniepoint.available, true, JSON.stringify(moniepoint));
+      assert.equal(moniepoint.reason, null);
+    } finally {
+      process.env.MONIEPOINT_TERMINALS_JSON = JSON.stringify({ 'till-1': working });
+    }
+  });
   it('shares read-only location receipts across tills without granting payment management', async () => {
     const row = await create('shared-location'); await manual(row);
     const otherCashier = new Types.ObjectId();
