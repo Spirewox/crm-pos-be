@@ -1,5 +1,5 @@
 import { allocateFifoCapped } from './fifo';
-import { approvalCheck, cashierCheck, offlineTotals, priceCheck, shortfallCheck, totalCheck, OFFLINE_SIGN_IN_MS } from './offline-sale';
+import { approvalCheck, cashierCheck, offlinePayments, offlineTotals, priceCheck, shortfallCheck, totalCheck, OFFLINE_SIGN_IN_MS } from './offline-sale';
 
 describe('offline sales: capped FIFO', () => {
   const older = { id: 'a', batchNumber: 'OLD', date: '2026-01-01', quantityRemaining: 3, unitCost: 10 };
@@ -66,5 +66,30 @@ describe('offline sales: checks', () => {
   it('works out totals as /pos/sales/quote does (VAT included)', () => {
     expect(offlineTotals([{ unitPriceKobo: 10_750, qty: 2, discountKobo: 500 }], 1000, 7.5, true)).toEqual({ subtotal: 21_500, discount: 1_500, afterLines: 21_000, tax: 1_395, total: 20_000 });
     expect(offlineTotals([{ unitPriceKobo: 10_000, qty: 1, discountKobo: 0 }], 0, 7.5, false).total).toBe(10_750);
+  });
+});
+
+describe('offline sales: payments (phase 4)', () => {
+  it('reads cash only as one confirmed amount for the whole total', () => {
+    expect(offlinePayments([{ method: 'Cash', amount: 5_000, tendered: 6_000 }], 5_000)).toEqual({ cashKobo: 5_000, reviews: [] });
+    expect(offlinePayments(undefined, 5_000)).toEqual({ cashKobo: 5_000, reviews: [] });
+  });
+  it('splits cash and transfer/card: cash covers what the reviewed payments do not', () => {
+    const read = offlinePayments([{ method: 'Cash', amount: 2_000 }, { method: 'Card', amount: 3_000, reference: ' POS-1 ', clientSubmissionId: 'c1' },
+      { method: 'Transfer', amount: 1_000, photoRef: 'file:///photo.jpg', clientSubmissionId: 't1' }], 6_000);
+    expect(read).toEqual({ cashKobo: 2_000, reviews: [
+      { method: 'Card', amountKobo: 3_000, reference: 'POS-1', clientSubmissionId: 'c1', hasPhoto: false },
+      { method: 'Transfer', amountKobo: 1_000, clientSubmissionId: 't1', hasPhoto: true },
+    ] });
+  });
+  it('refuses what a till cannot take offline', () => {
+    const error = (payments: unknown[], total = 5_000) => (offlinePayments(payments, total) as { error?: string }).error;
+    expect(error([{ method: 'Credit', amount: 5_000 }])).toMatch(/cash, transfer or card/);
+    expect(error([{ method: 'Moniepoint', amount: 5_000 }])).toMatch(/cash, transfer or card/);
+    expect(error([{ method: 'Transfer', amount: 5_000, clientSubmissionId: 'a' }])).toMatch(/reference or a receipt photo/);
+    expect(error([{ method: 'Transfer', amount: 5_000, reference: 'R' }])).toMatch(/clientSubmissionId/);
+    expect(error([{ method: 'Transfer', amount: 0, reference: 'R', clientSubmissionId: 'a' }])).toMatch(/amount/);
+    expect(error([{ method: 'Transfer', amount: 6_000, reference: 'R', clientSubmissionId: 'a' }])).toMatch(/more than the sale total/);
+    expect(error([{ method: 'Card', amount: 1, reference: 'R', clientSubmissionId: 'a' }, { method: 'Card', amount: 1, reference: 'S', clientSubmissionId: 'a' }])).toMatch(/share/);
   });
 });

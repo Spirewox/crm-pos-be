@@ -7,9 +7,10 @@ import { PosService, type ProductDoc } from './pos.service';
 import { CheckoutService } from './checkout.service';
 import { isDeviceToken, type PosOutboxActor } from './pos-auth';
 import {
-  OFFLINE_FLAG_LABEL, approvalCheck, cashierCheck, customerCheck, offlineTotals, priceCheck, shortfallCheck, totalCheck,
-  type OfflineCheck,
+  OFFLINE_FLAG_LABEL, approvalCheck, cashierCheck, customerCheck, offlineTotals, offlinePayments, priceCheck, shortfallCheck, totalCheck,
+  type OfflineCheck, type OfflinePayments,
 } from './offline-sale';
+import { saleMethod, salePaymentType } from './payment-parts';
 
 /** The till's tax settings (pos.service mapLocation): VAT 7.5%, included in prices. */
 const TAX_RATE_PCT = 7.5;
@@ -169,8 +170,17 @@ export class OfflineSalesService {
     return Number(line.saleWeightKg) / weight;
   }
 
-  private existingView(sale: any) {
-    return { data: { id: String(sale._id), clientSaleId: sale.client_sale_id, flags: sale.offline_flags || [], recordedAt: sale.recorded_at || sale.date, syncedAt: sale.synced_at || sale.createdAt }, idempotent: true };
+  private async existingView(sale: any) {
+    return { data: { ...(await this.saleView(sale)), recordedAt: sale.recorded_at || sale.date, syncedAt: sale.synced_at || sale.createdAt }, idempotent: true };
+  }
+
+  /** What the till keeps: the sale, its checks and (offline mode phase 4) the checkout its transfer/card payments are reviewed on. */
+  private async saleView(sale: any) {
+    const checkout = await this.model('PosCheckout').findOne({ client_sale_id: sale.client_sale_id }).select('_id status payment_review.submissions.id payment_review.submissions.client_submission_id').lean();
+    return { id: String(sale._id), clientSaleId: sale.client_sale_id, flags: sale.offline_flags || [],
+      checkoutId: checkout ? String(checkout._id) : null, checkoutStatus: checkout?.status ?? null,
+      reviewSubmissions: (checkout?.payment_review?.submissions || []).filter((s: any) => s.client_submission_id)
+        .map((s: any) => ({ clientSubmissionId: s.client_submission_id, submissionId: s.id })) };
   }
 
   /** POST /pos/offline-sales. */
@@ -181,40 +191,49 @@ export class OfflineSalesService {
     const existing = await this.model('Sale').findOne({ client_sale_id: clientSaleId }).lean();
     if (existing) {
       if (String(existing.hub) !== hubId || (existing.device_id && existing.device_id !== user.deviceId)) throw new ForbiddenException('Transaction belongs to another location or till');
-      return this.existingView(existing);
+      return await this.existingView(existing);
     }
     const lines = this.lines(payload);
     const recordedAt = new Date(String(payload.createdAt || ''));
     if (!Number.isFinite(+recordedAt)) throw new BadRequestException('createdAt is required');
-    const payments = Array.isArray(payload.payments) ? payload.payments : [];
-    if (payments.some((p: any) => p?.method !== 'Cash')) throw new BadRequestException('Offline sales are cash only');
     const cashierId = isDeviceToken(user) ? payload.cashierId : (payload.cashierId || user.sub);
     const cashier = await this.staff(cashierId, hub);
     if (!cashier) throw new BadRequestException('Each record must name the staff member who made it');
     const orderDiscountKobo = koboInt(payload.orderDiscount ?? 0, 'Cart discount');
     const claimedTotal = koboInt(payload.total, 'Total');
+    // Cash, plus (offline mode phase 4) transfer/card payments that go to payment review.
+    const payments = offlinePayments(payload.payments, claimedTotal);
+    if ('error' in payments) throw new BadRequestException(payments.error);
+    const review = payments.reviews.length ? { cashier: cashier.person, recordedAt, totalKobo: claimedTotal, cashKobo: payments.cashKobo,
+      reviews: payments.reviews, shiftId: text(payload.shiftId, 150) || undefined } : undefined;
 
     try {
       return await this.pos.inventoryTransaction(async () => {
         await this.pos.lockPaymentProducts({ lines });
-        const make = () => this.createSale({ payload, lines, hub, device, hubId, clientSaleId, recordedAt, cashier, orderDiscountKobo, claimedTotal });
-        const completed = await this.checkouts.completeOffline(clientSaleId, hubId, String(user.deviceId), async () => (await make())._id);
-        const sale = completed ? await this.model('Sale').findById(completed).lean() : await make();
-        return { data: { id: String(sale._id), clientSaleId, flags: sale.offline_flags || [], recordedAt: sale.recorded_at, syncedAt: sale.synced_at, completedCheckout: Boolean(completed) }, idempotent: false };
+        const make = () => this.createSale({ payload, lines, hub, device, hubId, clientSaleId, recordedAt, cashier, orderDiscountKobo, claimedTotal, payments });
+        const completed = await this.checkouts.completeOffline(clientSaleId, hubId, String(user.deviceId), make, review);
+        let sale: any;
+        if (completed) sale = await this.model('Sale').findById(completed.saleId).lean();
+        else {
+          const made = await make();
+          sale = made.sale;
+          if (review) await this.checkouts.openOfflineReview({ ...review, sale, snapshot: made.snapshot });
+        }
+        return { data: { ...(await this.saleView(sale)), recordedAt: sale.recorded_at, syncedAt: sale.synced_at, completedCheckout: Boolean(completed && !review) }, idempotent: false };
       });
     } catch (error: any) {
       // Two sends of the same sale at once: the second finds the first.
       if (error?.code !== 11000) throw error;
       const again = await this.model('Sale').findOne({ client_sale_id: clientSaleId }).lean();
       if (!again) throw error;
-      return this.existingView(again);
+      return await this.existingView(again);
     }
   }
 
   private async createSale(input: {
     payload: Record<string, any>; lines: Line[]; hub: any; device: any; hubId: string; clientSaleId: string; recordedAt: Date;
-    cashier: NonNullable<Awaited<ReturnType<OfflineSalesService['staff']>>>; orderDiscountKobo: number; claimedTotal: number;
-  }) {
+    cashier: NonNullable<Awaited<ReturnType<OfflineSalesService['staff']>>>; orderDiscountKobo: number; claimedTotal: number; payments: OfflinePayments;
+  }): Promise<{ sale: any; snapshot: any }> {
     const { payload, lines, hub, device, hubId, clientSaleId, recordedAt, cashier } = input;
     const checks: OfflineCheck[] = [];
 
@@ -239,6 +258,7 @@ export class OfflineSalesService {
     // Stock and prices, line by line.
     const items: any[] = [];
     const priceLines: Parameters<typeof priceCheck>[0] = [];
+    const snapshotLines: any[] = [];
     const lineDiscounts: Array<{ name: string; grossKobo: number; discountKobo: number }> = [];
     const shortByProduct = new Map<string, { product: ProductDoc; quantity: number }>();
     const takenByBatch = new Map<string, Record<string, number>>();
@@ -250,6 +270,8 @@ export class OfflineSalesService {
       if (!product || String(product.hub) !== hubId) throw new ForbiddenException('A product on this sale is not stocked at this location');
       const stockQuantity = this.stockQuantity(product, line);
       const name = product.name;
+      snapshotLines.push({ product: { _id: product._id, sku: (product as any).sku }, name, saleUnit: line.saleUnit, quantity: line.qty,
+        unitPriceKobo: line.unitPriceKobo, discountKobo: line.discountKobo, ...(line.saleWeightKg ? { saleWeightKg: line.saleWeightKg } : {}) });
       const serverPrice = Math.round((Number(line.saleUnit === 'Carton' ? product.carton_price : product.base_selling_price) || 0) * 100);
       priceLines.push({ name, saleUnit: line.saleUnit || product.unit_of_measure || 'unit', tillUnitPriceKobo: line.unitPriceKobo, serverUnitPriceKobo: serverPrice });
       lineDiscounts.push({ name, grossKobo: line.unitPriceKobo * line.qty, discountKobo: line.discountKobo });
@@ -313,14 +335,22 @@ export class OfflineSalesService {
     checks.sort((a, b) => order.indexOf(a.reason) - order.indexOf(b.reason));
 
     const amount = input.claimedTotal / 100;
+    // Every payment goes on the sale. Transfer/card ones stay under review (and the sale Pending) until a reviewer approves.
+    const { cashKobo, reviews } = input.payments;
+    const salePayments = [
+      ...(cashKobo > 0 ? [{ method: 'Cash', amount: cashKobo / 100, channel: 'manual', confirmed_by: cashier.person._id, confirmed_by_name: cashier.person.full_name, at: recordedAt }] : []),
+      ...reviews.map((r) => ({ method: saleMethod(r.method), amount: r.amountKobo / 100, reference: r.reference, channel: 'review', status: 'under_review' })),
+    ];
+    const underReview = reviews.length > 0;
     const profitAmount = Math.round(profit * 100) / 100;
     const now = new Date();
     const [sale] = await this.model('Sale').create([{
       customer: customer?._id ?? null, customer_name: customer?.customer_name || 'Walk-in',
       amount, profit_amount: profitAmount, profit_margin: amount ? Math.round((profitAmount / amount) * 10000) / 100 : 0,
       date: recordedAt, agent: cashier.person._id, agent_name: cashier.person.full_name || text(payload.cashierName, 200) || 'Cashier',
-      hub: new Types.ObjectId(hubId), status: 'Paid', item: items[0] || null, items, notes: note || undefined,
-      channel: 'POS', delivery_status: 'N/A', payment_type: 'Cash', payment_mode: 'Full Payment', amount_paid: amount,
+      hub: new Types.ObjectId(hubId), status: underReview ? 'Pending' : 'Paid', item: items[0] || null, items, notes: note || undefined,
+      channel: 'POS', delivery_status: 'N/A', payment_type: salePaymentType(salePayments) ?? 'Cash', payments: salePayments,
+      payment_mode: 'Full Payment', amount_paid: underReview ? cashKobo / 100 : amount, ...(underReview ? { payment_under_review: true } : {}),
       device_id: device.device_id, source: 'pos', client_sale_id: clientSaleId,
       offline: true, recorded_at: recordedAt, synced_at: now,
       offline_shortfall: shortByProduct.size ? [...shortByProduct.values()].map((s) => ({ product: s.product._id, product_name: s.product.name, quantity: Math.round(s.quantity * 1e6) / 1e6 })) : undefined,
@@ -343,7 +373,8 @@ export class OfflineSalesService {
     }
 
     if (checks.length) await this.openReview(sale, checks, hubId);
-    return sale.toObject();
+    return { sale: sale.toObject(), snapshot: { lines: snapshotLines, subtotal: computed.subtotal, discount: computed.discount,
+      tax: computed.tax, taxRatePct: TAX_RATE_PCT, taxInclusive: TAX_INCLUSIVE, total: input.claimedTotal } };
   }
 
   /** One review of the sale in the CRM's sale-flag review, with every check on it. */

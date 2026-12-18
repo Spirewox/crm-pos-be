@@ -1183,6 +1183,43 @@ export class PosService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Offline mode phase 4: a reviewer or manager cancelled an offline sale whose transfer/card payment was
+   * under review. The goods are counted back in: each batch the sale took gets a RETURN log and its saved
+   * balance back, the product its stock, and the sale is voided with who and why. Repeats change nothing.
+   */
+  async cancelOfflineSale(saleId: unknown, by: { by?: unknown; by_name?: string; reason?: string }) {
+    const sale = await this.saleModel.findById(saleId);
+    if (!sale || sale.status === 'Voided') return;
+    const now = new Date();
+    const back = new Map<string, number>();
+    for (const item of sale.items || []) {
+      const quantity = Number(item.stock_quantity ?? item.quantity) || 0;
+      if (!(quantity > 0)) continue;
+      const product = await this.productModel.findById(item.product).lean() as ProductDoc | null;
+      if (!product) continue;
+      const batch = normalizeBatchNumber(item.batch_number);
+      if (batch) {
+        await this.stockLogModel.create({
+          item: product._id, item_name: product.name, type: 'RETURN', quantity, uom: product.unit_of_measure || 'Units',
+          unit_cost: Number(item.unit_cost) || 0, unit_price: Number(item.unit_price) || 0, reference_id: sale.client_sale_id || String(sale._id),
+          notes: `Offline sale cancelled${by.reason ? `: ${by.reason}` : ''}`, agent: by.by && Types.ObjectId.isValid(String(by.by)) ? new Types.ObjectId(String(by.by)) : undefined,
+          batch_number: batch, date: now,
+        });
+        await this.syncSavedBatchBalances(product._id, batch, quantity);
+      }
+      back.set(String(product._id), (back.get(String(product._id)) || 0) + quantity);
+    }
+    for (const [id, quantity] of back) {
+      const fresh = await this.productModel.findById(id).lean();
+      await this.productModel.updateOne({ _id: id }, { $set: { current_stock: Math.round(((Number(fresh?.current_stock) || 0) + quantity) * 1e6) / 1e6, last_stock_update: now } });
+    }
+    sale.status = 'Voided';
+    sale.payment_under_review = undefined;
+    sale.cancelled = { by: by.by && Types.ObjectId.isValid(String(by.by)) ? new Types.ObjectId(String(by.by)) : undefined, by_name: by.by_name, reason: by.reason, at: now };
+    await sale.save();
+  }
+
   private paymentType(method?: string) {
     const m = String(method || 'Cash');
     if (m === 'Transfer') return 'Transfer';

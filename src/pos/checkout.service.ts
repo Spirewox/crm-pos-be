@@ -3,7 +3,7 @@ import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Model, Types } from 'mongoose';
 import { randomUUID } from 'crypto';
 import { PosService } from './pos.service';
-import { PosJwtPayload } from './pos-auth';
+import { isDeviceToken, PosJwtPayload, type PosOutboxActor } from './pos-auth';
 import { bullmqReconciliationEnabled, checkoutConfiguration, queuedPaymentDispatchEnabled, settingMilliseconds } from './checkout-config';
 import { MoniepointClient, TerminalEvidence } from './moniepoint.client';
 import { ProviderFailure } from './payment-provider';
@@ -15,7 +15,12 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 import { checkReceiptPhoto, receiptPhotoKey, storeReceiptPhoto, type UploadedPhoto } from './payment-review-photo';
 import { safeMessage } from './payment-trace';
-import { allParts, fitPart, partTotals, partsView, receiptPayments, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
+import { allParts, fitPart, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
+import type { OfflineReviewPayment } from './offline-sale';
+
+/** Offline mode phase 4: an offline sale's payments and who made it, for its payment-review checkout. */
+export type OfflineReviewInput = { cashier: { _id: unknown; full_name?: string }; recordedAt: Date; totalKobo: number; cashKobo: number;
+  reviews: OfflineReviewPayment[]; shiftId?: string };
 
 /** Reviewer-cancelled split sales whose money was already taken; the CRM gives it back (refunds are CRM-only). */
 export const CASH_TO_GIVE_BACK = 'pos_cash_to_give_back';
@@ -223,7 +228,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const parts = allParts(row, attempts as any[]);
     const totals = partTotals(row.due_kobo || 0, parts);
     const open = collecting(row) && roomFor(totals) > 0;
-    return { id: String(row._id), clientSaleId: row.client_sale_id, kind: row.kind, customerId: String(row.customer), customerName: row.customer_name,
+    return { id: String(row._id), clientSaleId: row.client_sale_id, kind: row.kind, customerId: row.customer ? String(row.customer) : null, customerName: row.customer_name,
       cashierId: String(row.cashier), cashierName: row.cashier_name,
       status: row.status, paymentMode: row.mode, totalKobo: row.total_kobo, dueKobo: row.due_kobo, creditKobo: row.credit_kobo,
       transferGraceUntil: row.transfer_grace_until ?? null, dueDate: row.due_date, receipt: row.receipt || null, reviewReason: row.review_reason || null, createdAt: row.createdAt,
@@ -322,6 +327,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       await this.giveBack(row, parts, by);
       await this.closeUnsentAttempts(row._id);
       if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
+      if (row.offline && row.sale_id) await this.pos.cancelOfflineSale(row.sale_id, by);
       row.transfer_grace_until = undefined;
       row.abandoned = { by: by.by, by_name: by.by_name, reason: by.reason, source: by.source, at: now };
       row.abandon_request = undefined; row.abandon_error = undefined;
@@ -723,6 +729,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     }
     if (row.status === 'payment_review') row.receipt = await this.provisionalReceipt(row, parts);
     this.refreshReviewState(row, totals.remainingKobo);
+    await this.syncOfflineSale(row, parts);
     await row.save();
   }
 
@@ -795,7 +802,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const payments = receiptPayments(confirmed, row.credit_kobo).map(({ partId: _, ...p }) => p);
     const single = confirmed.length === 1 ? confirmed[0] : undefined;
     const method: string = single?.method ?? (confirmed.length ? 'Mixed' : 'Credit');
-    if (row.kind === 'sale') {
+    if (row.kind === 'sale' && row.offline) {
+      // Offline mode phase 4: the sale was recorded when the till synced; it is now fully paid.
+      await this.syncOfflineSale(row, confirmed);
+    } else if (row.kind === 'sale') {
       if (row.reservation_state !== 'held') throw new ConflictException('Stock reservation needs reconciliation');
       await this.pos.releasePayment(row.allocations);
       const actor: PosJwtPayload = { sub: String(row.cashier), role: 'cashier', hubId: String(row.hub), deviceId: row.device_id };
@@ -867,7 +877,8 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
    * stock the checkout still holds, lets `record` make the sale, then closes the checkout as
    * completed so no second sale is made. Returns false when there is no open checkout to complete.
    */
-  async completeOffline(clientSaleId: string, hubId: string, deviceId: string, record: () => Promise<Types.ObjectId>): Promise<Types.ObjectId | false> {
+  async completeOffline(clientSaleId: string, hubId: string, deviceId: string, record: () => Promise<{ sale: any; snapshot: any }>,
+    review?: OfflineReviewInput): Promise<{ saleId: Types.ObjectId; checkoutId?: Types.ObjectId } | false> {
     const found = await this.model('PosCheckout').findOne({ client_sale_id: clientSaleId }).select('_id hub device_id status kind').lean();
     if (!found || found.kind !== 'sale' || ['completed', 'cancelled'].includes(found.status)) return false;
     if (String(found.hub) !== hubId || found.device_id !== deviceId) throw new ForbiddenException('This sale belongs to another location or till');
@@ -875,8 +886,14 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     if (row.status === 'completed' || row.status === 'cancelled') return false;
     const held = row.reservation_state === 'held';
     if (held) await this.pos.releasePayment(row.allocations);
-    const saleId = await record();
+    const made = await record();
+    const saleId = made.sale._id;
     if (held) row.reservation_state = 'consumed';
+    // Offline mode phase 4: paid (partly) by transfer/card offline, so this checkout goes to payment review instead.
+    if (review?.reviews.length) {
+      await this.closeUnsentAttempts(row._id);
+      return { saleId, checkoutId: await this.openOfflineReview({ ...review, sale: made.sale, snapshot: made.snapshot }, row) };
+    }
     const now = new Date();
     if (row.payment_review && OPEN_REVIEW_STATES.includes(row.payment_review.state)) {
       Object.assign(row.payment_review, { state: 'cancelled', updated_at: now, error: 'Paid in cash while the till was offline' });
@@ -886,7 +903,87 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     row.status = 'completed'; row.confirmed_at = now; row.confirmation_source = 'offline';
     await row.save();
     await this.closeUnsentAttempts(row._id);
-    return saleId;
+    return { saleId };
+  }
+
+  /**
+   * Offline mode phase 4 (specs/pos-offline-phase-4-offline-transfer-card.md): a sale the till made offline
+   * and paid partly or wholly by transfer/card. Runs inside the offline sale's transaction, after the sale is
+   * recorded (its stock is gone: nothing is held). The checkout gets a confirmed part for the cash and one
+   * part under review per transfer/card payment, each with its submission (reference now, the photo later on
+   * POST /pos/checkouts/:id/payment-review with the same clientSubmissionId). Reviewers then approve, reject or
+   * cancel as for any till payment. `existing` is an online checkout the till made before the network went.
+   */
+  async openOfflineReview(input: OfflineReviewInput & { sale: any; snapshot: any }, existing?: any): Promise<Types.ObjectId> {
+    const now = new Date();
+    const { sale } = input;
+    const cashierId = new Types.ObjectId(String(input.cashier._id));
+    const row = existing ?? new (this.model('PosCheckout'))({
+      client_sale_id: sale.client_sale_id, kind: 'sale', hub: sale.hub, device_id: sale.device_id,
+      cashier: cashierId, cashier_name: input.cashier.full_name, customer: sale.customer ?? undefined, customer_name: sale.customer_name,
+      mode: 'full_payment', total_kobo: input.totalKobo, due_kobo: input.totalKobo, credit_kobo: 0, status: 'awaiting', reservation_state: 'consumed',
+      sale_payload: { clientSaleId: sale.client_sale_id, customerId: sale.customer ? String(sale.customer) : undefined, customerName: sale.customer_name,
+        cashierName: input.cashier.full_name, deviceId: sale.device_id, hubId: String(sale.hub), shiftId: input.shiftId },
+    });
+    row.offline = { recorded_at: input.recordedAt, synced_at: now };
+    row.sale_id = sale._id; row.snapshot = input.snapshot; row.reservation_state = 'consumed';
+    row.total_kobo = input.totalKobo; row.due_kobo = input.totalKobo; row.credit_kobo = 0; row.mode = 'full_payment';
+    row.transfer_grace_until = undefined;
+    if (!existing) row.parts = [];
+    const parts: PaymentPart[] = existing ? this.ensureParts(row) : row.parts;
+    const review = row.payment_review || { submissions: [], opened_at: now };
+    // What the till sent online before the network went is replaced by what it took offline.
+    for (const part of parts) if (part.status === 'under_review') Object.assign(part, { status: 'cancelled', note: 'Replaced by the till\'s offline sale' });
+    for (const s of review.submissions) if (!s.decision) Object.assign(s, { decision: 'cancelled', decision_reason: 'Replaced by the till\'s offline sale', decided_by: null, decided_by_name: 'Till (offline sale)', decided_at: now });
+    if (input.cashKobo > 0) parts.push({ id: partId(), client_part_id: `${sale.client_sale_id}:offline-cash`, method: 'Cash', channel: 'manual', amount_kobo: input.cashKobo,
+      status: 'confirmed', account: 'Cash (offline)', reason: 'Taken while the till was offline', confirmed_at: input.recordedAt,
+      confirmed_by: cashierId, confirmed_by_name: input.cashier.full_name });
+    const submitted: Array<{ clientSubmissionId: string; submissionId: string }> = [];
+    for (const payment of input.reviews) {
+      const submissionId = randomUUID();
+      const part: PaymentPart = { id: partId(), client_part_id: payment.clientSubmissionId, method: payment.method, channel: 'review', amount_kobo: payment.amountKobo,
+        status: 'under_review', reference: payment.reference, review_submission_id: submissionId };
+      parts.push(part);
+      review.submissions.push({ id: submissionId, client_submission_id: payment.clientSubmissionId, method: payment.method, amount_kobo: payment.amountKobo,
+        reference: payment.reference, submitted_by: cashierId, submitted_by_name: input.cashier.full_name, submitted_at: now, part_id: part.id,
+        offline: true, recorded_at: input.recordedAt, ...(payment.hasPhoto ? { photo_pending: true } : {}) });
+      submitted.push({ clientSubmissionId: payment.clientSubmissionId, submissionId });
+    }
+    review.state = 'waiting'; review.updated_at = now; review.offline = true; delete review.decision; delete review.error;
+    row.payment_review = review; row.markModified('payment_review'); row.markModified('parts');
+    await this.settle(row, 'payment_review');
+    for (const [index, payment] of input.reviews.entries()) {
+      await this.db.db!.collection('crm_event_outbox').insertOne({
+        eventId: randomUUID(), type: 'pos.payment_review.submitted.v1', status: 'pending', generation: 0, attempts: 0,
+        occurredAt: now, nextDispatchAt: now, dedupeKey: `pos-payment-review:${row._id}:${submitted[index].submissionId}`,
+        payload: { checkout_id: String(row._id), submission_id: submitted[index].submissionId, hub: String(row.hub), client_sale_id: row.client_sale_id,
+          customer_name: row.customer_name, cashier_name: row.cashier_name, submitted_by: String(cashierId), method: payment.method, amount_kobo: payment.amountKobo,
+          has_photo: payment.hasPhoto, has_reference: Boolean(payment.reference), resubmission: false, offline: true },
+      }, { session: this.session() });
+    }
+    return row._id;
+  }
+
+  /**
+   * An offline checkout's sale follows its parts: payments are the parts that count (confirmed or under
+   * review), amount_paid the confirmed ones, and it stays Pending while anything is unconfirmed.
+   */
+  private async syncOfflineSale(row: any, parts: PaymentPart[]) {
+    if (!row.offline || !row.sale_id) return;
+    const counted = parts.filter(p => p.status === 'confirmed' || p.status === 'under_review');
+    const paid = counted.filter(p => p.status === 'confirmed').reduce((sum, p) => sum + p.amount_kobo, 0);
+    const underReview = counted.some(p => p.status === 'under_review');
+    const done = paid >= row.due_kobo;
+    await this.model('Sale').updateOne({ _id: row.sale_id, status: { $ne: 'Voided' } }, {
+      $set: { payments: counted.map(p => ({ method: saleMethod(p.method), amount: p.amount_kobo / 100, reference: p.reference, channel: p.channel,
+        confirmed_by: p.status === 'confirmed' && p.confirmed_by && Types.ObjectId.isValid(String(p.confirmed_by)) ? new Types.ObjectId(String(p.confirmed_by)) : undefined,
+        confirmed_by_name: p.status === 'confirmed' ? p.confirmed_by_name : undefined, at: p.confirmed_at,
+        ...(p.status === 'under_review' ? { status: 'under_review' } : {}) })),
+        payment_type: salePaymentType(counted.map(p => ({ method: p.method }))) ?? 'Cash',
+        amount_paid: Math.min(paid, row.due_kobo) / 100, status: done ? 'Paid' : 'Pending',
+        ...(underReview ? { payment_under_review: true } : {}) },
+      ...(underReview ? {} : { $unset: { payment_under_review: '' } }),
+    }, { session: this.session() });
   }
 
   /** The receipt the till prints: final once completed, marked PAYMENT UNDER REVIEW while a reviewer checks the money. */
@@ -897,7 +994,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return {
       origin: { storeName: originHub?.hub_name, deviceLabel: originDevice?.label },
       id: row.client_sale_id, deviceId: row.device_id, storeId: String(row.hub), hubId: String(row.hub), cashierId: String(row.cashier), cashierName: row.cashier_name,
-      customerId: String(row.customer), customerName: row.customer_name, shiftId: row.sale_payload?.shiftId,
+      customerId: row.customer ? String(row.customer) : undefined, customerName: row.customer_name, shiftId: row.sale_payload?.shiftId,
       kind: row.kind, paymentMode: row.mode, creditBalanceKobo: row.credit_kobo, dueDate: row.due_date, creditId: row.credit ? String(row.credit) : undefined,
       lines: snap ? snap.lines.map((line: any) => ({ productId: String(line.product._id), name: line.name, sku: line.product.sku,
         unit: line.saleUnit, saleUnit: line.saleUnit, qty: line.quantity, unitPrice: line.unitPriceKobo, discount: line.discountKobo,
@@ -913,11 +1010,17 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
    * Sends a card, transfer or other payment to the CRM for review, with a reference, a receipt photo or both.
    * The stock stays held and no sale exists until a reviewer approves. Safe to retry with the same clientSubmissionId.
    */
-  async submitForReview(user: PosJwtPayload, id: string, input: any, photo?: UploadedPhoto) {
-    const checkout = await this.row(user, id);
+  async submitForReview(user: PosOutboxActor, id: string, input: any, photo?: UploadedPhoto) {
     const clientId = text(input.clientSubmissionId, 150);
     if (!clientId) throw new BadRequestException('clientSubmissionId is required');
+    // Offline mode phase 4: the till's outbox sends an offline payment's receipt photo here, with the
+    // cashier's session or the till's device token. The submission was made when the sale synced.
+    if (isDeviceToken(user)) return this.attachOfflinePhoto(user, id, clientId, photo);
     const known = (row: any) => (row.payment_review?.submissions || []).some((s: any) => s.client_submission_id === clientId);
+    // Any cashier signed in on the till that took it may send it (the outbox sends with whoever is signed in).
+    const offline = Types.ObjectId.isValid(id) ? await this.model('PosCheckout').findById(id).select('offline payment_review').lean() : null;
+    if (offline?.offline && known(offline)) return this.attachOfflinePhoto(user, id, clientId, photo);
+    const checkout = await this.row(user, id);
     if (known(checkout)) return this.view(checkout);
     const method = String(input.method || '');
     if (!REVIEW_METHODS.includes(method)) throw new BadRequestException('Choose transfer, card or other');
@@ -967,6 +1070,31 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           has_photo: Boolean(photoKey), has_reference: Boolean(reference), resubmission },
       }, { session: this.session() });
     });
+    return this.view(await this.model('PosCheckout').findById(id));
+  }
+
+  /**
+   * Offline mode phase 4: the receipt photo for a transfer/card payment the till took offline. The submission
+   * exists (POST /pos/offline-sales made it); this stores the photo on it once. Repeats, and a payment that
+   * had no photo, return the checkout unchanged, so the till can delete its copy once this answers.
+   */
+  private async attachOfflinePhoto(user: PosOutboxActor, id: string, clientId: string, photo?: UploadedPhoto) {
+    if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Checkout not found');
+    const checkout = await this.model('PosCheckout').findById(id);
+    if (!checkout) throw new NotFoundException('Checkout not found');
+    if (String(checkout.hub) !== user.hubId || checkout.device_id !== user.deviceId) throw new ForbiddenException('This checkout belongs to another location or till');
+    const find = (row: any) => (row.payment_review?.submissions || []).find((s: any) => s.client_submission_id === clientId);
+    const submission = find(checkout);
+    if (!checkout.offline || !submission?.offline) throw new BadRequestException('Only payments taken offline can be sent with the till\'s token');
+    if (!submission.photo_pending || submission.photo_key) return this.view(checkout);
+    if (!photo) throw new BadRequestException('The receipt photo is missing');
+    const photoType = checkReceiptPhoto(photo);
+    const key = receiptPhotoKey(String(checkout._id), submission.id, photoType);
+    await storeReceiptPhoto(key, photoType, photo.buffer);
+    await this.model('PosCheckout').updateOne({ _id: checkout._id, 'payment_review.submissions.client_submission_id': clientId },
+      { $set: { 'payment_review.submissions.$.photo_key': key, 'payment_review.submissions.$.photo_type': photoType,
+        'payment_review.submissions.$.photo_received_at': new Date(), 'payment_review.updated_at': new Date() },
+      $unset: { 'payment_review.submissions.$.photo_pending': '' } });
     return this.view(await this.model('PosCheckout').findById(id));
   }
 
@@ -1038,13 +1166,17 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
             // Only this part reopens; the money already taken stays.
             if (part) Object.assign(part, { status: 'rejected', note: decision.reason || undefined });
             review.state = 'waiting';
-            this.refreshReviewState(row, partTotals(row.due_kobo, allParts(row, await this.liveAttempts(row))).remainingKobo);
+            const counted = allParts(row, await this.liveAttempts(row));
+            this.refreshReviewState(row, partTotals(row.due_kobo, counted).remainingKobo);
+            await this.syncOfflineSale(row, counted);
           } else {
             review.state = 'cancelled';
             for (const other of parts) if (other.status === 'under_review') Object.assign(other, { status: 'cancelled', note: 'Sale cancelled by a reviewer' });
             await this.giveBack(row, parts, decision);
             await this.closeUnsentAttempts(row._id);
             if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
+            // An offline sale already took its stock: it is voided and the stock counted back in.
+            if (row.offline && row.sale_id) await this.pos.cancelOfflineSale(row.sale_id, decision);
             row.status = 'cancelled';
           }
           await row.save();

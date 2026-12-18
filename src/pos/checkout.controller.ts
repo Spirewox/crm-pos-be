@@ -4,7 +4,7 @@ import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import { CheckoutService } from './checkout.service';
-import { PosJwtGuard, type PosJwtPayload, PosUser } from './pos-auth';
+import { AllowDeviceToken, PosJwtGuard, type PosJwtPayload, type PosOutboxActor, PosUser } from './pos-auth';
 import { RECEIPT_PHOTO_MAX_BYTES, type UploadedPhoto } from './payment-review-photo';
 
 @Controller('pos')
@@ -57,9 +57,10 @@ export class CheckoutController {
   manual(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>) { return this.checkouts.manual(user, id, body); }
 
   // Card, transfer and other payments: a reference, a receipt photo or both, checked by a reviewer in the CRM.
-  @Post('checkouts/:id/payment-review') @UseGuards(PosJwtGuard)
+  // Offline mode phase 4: the till's device token may send the receipt photo of a payment it took offline.
+  @Post('checkouts/:id/payment-review') @UseGuards(PosJwtGuard) @AllowDeviceToken()
   @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: RECEIPT_PHOTO_MAX_BYTES, files: 1 } }))
-  submitForReview(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>, @UploadedFile() photo?: UploadedPhoto) {
+  submitForReview(@PosUser() user: PosOutboxActor, @Param('id') id: string, @Body() body: Record<string, unknown>, @UploadedFile() photo?: UploadedPhoto) {
     return this.checkouts.submitForReview(user, id, body, photo);
   }
 

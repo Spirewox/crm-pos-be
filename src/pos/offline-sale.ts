@@ -147,3 +147,48 @@ export function offlineTotals(lines: Array<{ unitPriceKobo: number; qty: number;
   const total = taxInclusive || rate <= 0 ? net : net + tax;
   return { subtotal, discount: lineDiscount + orderDiscountKobo, afterLines, tax, total: Math.round(total) };
 }
+
+/**
+ * Offline mode phase 4 (specs/pos-offline-phase-4-offline-transfer-card.md): how an offline sale was paid.
+ * Cash, plus transfer or card payments with a reference and/or a receipt photo. Each transfer/card payment
+ * becomes a split-payment part under review for its own amount; the cash is a confirmed part for the rest.
+ */
+export const OFFLINE_REVIEW_METHODS = ['Transfer', 'Card'] as const;
+export type OfflineReviewPayment = {
+  method: (typeof OFFLINE_REVIEW_METHODS)[number];
+  amountKobo: number;
+  reference?: string;
+  clientSubmissionId: string;
+  /** The till took a receipt photo; it follows on POST /pos/checkouts/:id/payment-review. */
+  hasPhoto: boolean;
+};
+export type OfflinePayments = { cashKobo: number; reviews: OfflineReviewPayment[] };
+
+/**
+ * Reads the till's `payments` for a sale of `totalKobo`. Refuses (returns a message) what the till could
+ * never have taken offline: credit, Moniepoint, a transfer/card with neither reference nor photo, or
+ * transfer/card payments over the total. Cash makes up whatever transfer/card didn't cover.
+ */
+export function offlinePayments(raw: unknown, totalKobo: number): OfflinePayments | { error: string } {
+  const list = Array.isArray(raw) ? raw : [];
+  const reviews: OfflineReviewPayment[] = [];
+  const seen = new Set<string>();
+  for (const p of list as any[]) {
+    const method = String(p?.method ?? '');
+    if (method === 'Cash') continue;
+    if (!(OFFLINE_REVIEW_METHODS as readonly string[]).includes(method)) return { error: 'Offline sales take cash, transfer or card only' };
+    const amountKobo = Number(p.amount ?? p.amountKobo);
+    if (!Number.isSafeInteger(amountKobo) || amountKobo <= 0) return { error: 'Each transfer or card payment needs an amount in kobo' };
+    const reference = String(p.reference ?? '').trim().slice(0, 120) || undefined;
+    const hasPhoto = p.hasPhoto === true || typeof p.photoRef === 'string' && p.photoRef.length > 0;
+    if (!reference && !hasPhoto) return { error: 'Each transfer or card payment needs a reference or a receipt photo' };
+    const clientSubmissionId = String(p.clientSubmissionId ?? '').trim().slice(0, 150);
+    if (!clientSubmissionId) return { error: 'Each transfer or card payment needs a clientSubmissionId' };
+    if (seen.has(clientSubmissionId)) return { error: 'Two payments share a clientSubmissionId' };
+    seen.add(clientSubmissionId);
+    reviews.push({ method: method as OfflineReviewPayment['method'], amountKobo, ...(reference ? { reference } : {}), clientSubmissionId, hasPhoto });
+  }
+  const reviewKobo = reviews.reduce((sum, r) => sum + r.amountKobo, 0);
+  if (reviewKobo > totalKobo) return { error: 'Transfer and card payments come to more than the sale total' };
+  return { cashKobo: totalKobo - reviewKobo, reviews };
+}

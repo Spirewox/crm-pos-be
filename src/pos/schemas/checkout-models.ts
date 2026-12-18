@@ -5,7 +5,8 @@ export const PosCheckoutSchema = new Schema({
   kind: { type: String, enum: ['sale', 'repayment'], default: 'sale' },
   hub: { type: Schema.Types.ObjectId, ref: 'Hub', required: true }, device_id: { type: String, required: true },
   cashier: { type: Schema.Types.ObjectId, ref: 'User', required: true }, cashier_name: String,
-  customer: { type: Schema.Types.ObjectId, ref: 'Customer', required: true }, customer_name: String,
+  // An offline sale (offline mode phase 4) may be for a walk-in customer.
+  customer: { type: Schema.Types.ObjectId, ref: 'Customer', required(this: any) { return !this.offline; } }, customer_name: String,
   credit: { type: Schema.Types.ObjectId, ref: 'CreditRecord' }, sale_id: { type: Schema.Types.ObjectId, ref: 'Sale' },
   status: { type: String, enum: ['awaiting', 'completed', 'cancelled', 'review', 'payment_review'], default: 'awaiting' },
   mode: { type: String, enum: ['full_payment', 'partial_credit', 'full_credit'], required: true },
@@ -27,6 +28,11 @@ export const PosCheckoutSchema = new Schema({
   /** Who cancelled a checkout from the till before any money was taken. */
   cancelled_by_name: String,
   transfer_grace_until: Date, transfer_remind_at: Date,
+  /**
+   * Offline mode phase 4: a sale the till made offline and paid partly or wholly by transfer/card. The sale
+   * already exists (sale_id) and its stock is gone, so nothing is held. { recorded_at, synced_at }.
+   */
+  offline: Schema.Types.Mixed,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });
 PosCheckoutSchema.index({ transfer_grace_until: 1 }, { sparse: true });

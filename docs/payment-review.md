@@ -194,3 +194,31 @@ giveBackKobo, expired }`. `cancelled` comes from `abandoned` (manager or CRM can
 decision, or `cancelled_by_name` (a till cancel before any money was taken). `giveBackKobo` is the open
 `pos_cash_to_give_back` amount. Legacy transfers get the same shape with `expired` set for expired requests.
 The words and colours live in crm-pos-mobile `src/lib/checkout-status.ts` and sales-os `lib/checkout-status.ts`.
+
+## Offline transfer and card payments (specs/pos-offline-phase-4-offline-transfer-card.md)
+
+With the network down a till can take cash plus transfer/card payments, each with a reference and/or a
+receipt photo. The customer leaves with the goods; the receipt says "Payment under review" and "Not yet synced".
+
+- **Sale:** `POST /pos/offline-sales` takes `payments: [{ method: 'Cash', amount }, { method: 'Transfer' | 'Card', amount,
+  reference?, hasPhoto, clientSubmissionId }]` (amounts in kobo). Credit and Moniepoint are refused, as is a transfer/card
+  payment with neither reference nor photo or more transfer/card than the total; cash makes up the rest. The sale is
+  recorded under phase 3 rules (stock taken at once, capped FIFO, checks). With a transfer/card payment it is `Pending`
+  with `payment_under_review: true`, and `payments[]` lists every part (`status: 'under_review'` on the reviewed ones).
+- **Checkout:** the same call opens a `pos_checkouts` row with `offline: { recorded_at, synced_at }`, `sale_id`,
+  `reservation_state: 'consumed'` (nothing held) and no customer for a walk-in. Parts: one confirmed `Cash` part
+  (`client_part_id` `<clientSaleId>:offline-cash`), one `under_review` part per transfer/card payment
+  (`client_part_id` = its `clientSubmissionId`). Each has a submission made then, with `offline: true`, `recorded_at`
+  and `photo_pending: true` when the till has a photo still to send. The answer carries `checkoutId`, `checkoutStatus` and
+  `reviewSubmissions: [{ clientSubmissionId, submissionId }]`; a repeat returns the same. An online checkout already open
+  under the same `clientSaleId` becomes this checkout: its hold is released and its open submissions are cancelled.
+- **Photo:** the till's outbox then sends `POST /pos/checkouts/:id/payment-review` (multipart, same `clientSubmissionId`,
+  `photo`) with any PIN session on that till or the device sync token. It stores the photo once and clears
+  `photo_pending`; repeats, and payments without a photo, change nothing. The till deletes its copy only after a 2xx.
+  The device token can only do this, for payments taken offline on that till.
+- **Decisions** are the usual ones. Approve confirms the part; once nothing is left the checkout completes and the
+  existing sale becomes `Paid` (no second sale). Reject reopens that part and notifies the till; the cashier collects
+  again online (cash, Moniepoint or a new review). Cancel (or a manager's/CRM's unfinished cancel) voids the sale
+  (`cancelled: { by, by_name, reason, at }`), writes a `RETURN` stock log per batch it took, puts the batches' saved
+  balances and the product's stock back, and lists the offline cash on cash to give back.
+- The sale's `payments`, `payment_type`, `amount_paid` and status follow the checkout's parts after each change.

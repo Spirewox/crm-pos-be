@@ -105,7 +105,9 @@ export const SaleSchema = new Schema(
     /** Each part of a till payment (split payments). Amounts in naira; methods in the CRM's names (a card is POS). */
     payments: {
       type: [new Schema({ method: String, amount: Number, reference: String, channel: String,
-        confirmed_by: Schema.Types.ObjectId, confirmed_by_name: String, at: Date }, { _id: false })],
+        confirmed_by: Schema.Types.ObjectId, confirmed_by_name: String, at: Date,
+        // Offline mode phase 4: a transfer/card part of an offline sale still with the reviewers.
+        status: String }, { _id: false })],
       default: undefined,
     },
     payment_mode: { type: String, default: 'Full Payment' },
@@ -130,6 +132,10 @@ export const SaleSchema = new Schema(
     },
     /** The offline checks that raised a review (offline_stock_shortfall, offline_price_difference, ...). */
     offline_flags: { type: [String], default: undefined },
+    /** Offline mode phase 4: a transfer/card part of this offline sale is with the payment reviewers (status Pending until approved). */
+    payment_under_review: { type: Boolean, default: undefined },
+    /** Offline mode phase 4: a reviewer or manager cancelled this offline sale and its stock was returned (status Voided). */
+    cancelled: { type: new Schema({ by: Schema.Types.ObjectId, by_name: String, reason: String, at: Date }, { _id: false }), default: undefined },
     /** The open review of this sale (the CRM's credit_reviews), as the CRM sets it when someone flags a sale. */
     review_id: { type: Schema.Types.ObjectId, default: undefined },
   },
