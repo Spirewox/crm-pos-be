@@ -71,6 +71,17 @@ export class PosController {
     return this.posService.verifyPin(body);
   }
 
+  /**
+   * Offline mode phase 2: the till upgrades someone's offline sign-in to a PIN session when
+   * the network returns. Device sync token only; body `{ staffId, authVersion }`.
+   */
+  @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
+  @Post('auth/device-session')
+  deviceSession(@PosUser() user: PosOutboxActor, @Body() body: { staffId?: unknown; authVersion?: unknown }) {
+    return this.posService.deviceSession(user, body);
+  }
+
   /** A supervisor's username/PIN check for approvals on this till session; signs no one in. */
   @UseGuards(PosJwtGuard)
   @Post('auth/supervisor')

@@ -27,6 +27,19 @@ const POS_FULL_PERMISSIONS: Record<'cashier' | 'manager', readonly string[]> = {
   cashier: [],
   manager: ['discount.approve', 'refund.approve'],
 };
+/**
+ * How long after a person's last online PIN sign-in on a till that till may still upgrade
+ * their offline session (POST /pos/auth/device-session). The till allows offline sign-in for
+ * 3 days after the last online one; the extra day covers a session opened near the end.
+ */
+export const DEVICE_SESSION_WINDOW_MS = 4 * 24 * 60 * 60 * 1000;
+export const DEVICE_SESSION_REFUSED = {
+  inactive: 'Your account has been deactivated. Ask a manager.',
+  moved: 'You are no longer assigned to this location. Ask a manager.',
+  changed: 'Your access has changed. Sign in again with your PIN.',
+  notSeen: 'Sign in with your PIN while the till is online.',
+  disabled: 'Offline sign-in is turned off for this location. Sign in with your PIN.',
+} as const;
 
 type RoleDoc = { _id: Types.ObjectId; name?: string; label?: string };
 type UserDoc = {
@@ -37,6 +50,7 @@ type UserDoc = {
   is_active?: boolean;
   password?: string;
   pin_hash?: string;
+  auth_version?: number;
   hub?: Types.ObjectId | { _id: Types.ObjectId };
   role?: RoleDoc | Types.ObjectId;
 };
@@ -50,6 +64,7 @@ type HubDoc = {
   location_type?: string;
   ownership_type?: string | null;
   hub_manager?: Types.ObjectId | null;
+  pos_offline_sign_in?: boolean;
 };
 type ProductDoc = {
   _id: Types.ObjectId;
@@ -116,6 +131,7 @@ type DeviceDoc = {
   bound_at?: Date;
   credential_id?: string;
   revoked?: boolean;
+  staff_sign_ins?: Map<string, Date> | Record<string, Date>;
   save: () => Promise<unknown>;
 };
 
@@ -277,6 +293,8 @@ export class PosService implements OnModuleDestroy {
       taxRatePct: POS_TAX_RATE_PCT,
       taxInclusive: POS_TAX_INCLUSIVE,
       maxDiscountPct: POS_MAX_DISCOUNT_PCT,
+      // Offline mode phase 2: on unless the location turned it off.
+      offlineSignIn: h.pos_offline_sign_in !== false,
     };
   }
 
@@ -460,10 +478,11 @@ export class PosService implements OnModuleDestroy {
     if (refId(user.hub) === String(hub._id) || refId(hub.hub_manager) === String(user._id)) {
       return hub;
     }
+    // code staff_moved: the till forgets this person's saved offline PIN (offline mode phase 2).
     if ((user.role as RoleDoc | undefined)?.name === 'hub_manager') {
-      throw new ForbiddenException('You cannot sign in to this till because you are not assigned to manage this location. Use a till at your assigned location or ask an administrator to check your location assignment.');
+      throw new ForbiddenException({ message: 'You cannot sign in to this till because you are not assigned to manage this location. Use a till at your assigned location or ask an administrator to check your location assignment.', code: 'staff_moved' });
     }
-    throw new ForbiddenException('Your staff account is not assigned to this till’s location. Ask a manager to check your location assignment.');
+    throw new ForbiddenException({ message: 'Your staff account is not assigned to this till’s location. Ask a manager to check your location assignment.', code: 'staff_moved' });
   }
 
   /**
@@ -487,7 +506,15 @@ export class PosService implements OnModuleDestroy {
         .findOne({ $or: [{ username: identifier }, { email: identifier }] })
         .populate('role');
     }
-    if (!user || user.is_active === false) throw new UnauthorizedException('Invalid PIN');
+    if (!user) throw new UnauthorizedException('Invalid PIN');
+    if (user.is_active === false) {
+      // Say "deactivated" only to someone who knows the PIN; the till then forgets their
+      // saved offline PIN (code staff_inactive, offline mode phase 2). Anyone else: Invalid PIN.
+      if (user.pin_hash && (await bcrypt.compare(pin, user.pin_hash))) {
+        throw new ForbiddenException({ message: DEVICE_SESSION_REFUSED.inactive, code: 'staff_inactive' });
+      }
+      throw new UnauthorizedException('Invalid PIN');
+    }
 
     const hub = await this.getHubForUser(user, tillHubId);
 
@@ -513,7 +540,7 @@ export class PosService implements OnModuleDestroy {
     try {
       ({ mapped } = await this.checkStaffPin({ username: dto.username, email: dto.email }, pin, actor.hubId));
     } catch (err) {
-      if (err instanceof ForbiddenException) {
+      if (err instanceof ForbiddenException && (err.getResponse() as { code?: string })?.code === 'staff_moved') {
         throw new ForbiddenException('This supervisor is not assigned to this till’s location');
       }
       throw err;
@@ -558,17 +585,75 @@ export class PosService implements OnModuleDestroy {
       await registered.save();
     }
 
+    // The till may upgrade this person's offline session later (deviceSession).
+    await this.deviceModel.updateOne(
+      { _id: registered._id },
+      { $set: { [`staff_sign_ins.${String(user._id)}`]: new Date() } },
+    );
+    return this.pinSession(user, mapped, hub, deviceId);
+  }
+
+  /** A PIN session token plus what the till saves for offline sign-in (offline mode phase 2). */
+  private pinSession(
+    user: UserDoc,
+    mapped: NonNullable<ReturnType<PosService['toStaff']>>,
+    hub: HubDoc,
+    deviceId: string,
+  ) {
     const token = this.jwt.sign(
       {
         sub: String(user._id),
         role: mapped.role,
         hubId: String(hub._id),
         ownershipType: hub.ownership_type ?? null,
-        deviceId: dto.deviceId,
+        deviceId,
       } satisfies PosJwtPayload,
       { expiresIn: '12h' },
     );
-    return { staff: mapped, token, location: this.mapLocation(hub) };
+    const permissions = [...POS_FULL_PERMISSIONS[mapped.role]];
+    return {
+      staff: mapped,
+      token,
+      location: this.mapLocation(hub),
+      permissions,
+      canApproveDiscount: permissions.includes('discount.approve'),
+      authVersion: user.auth_version ?? 0,
+    };
+  }
+
+  /**
+   * Upgrades a till's offline sign-in to a PIN session (offline mode phase 2). The till
+   * proves itself with its device sync token and names the person and the auth_version it
+   * saved at their last online sign-in. Refused (403) when the person is inactive, no longer
+   * at this location, their access changed since (auth_version), they haven't signed in
+   * online on this till recently, or the location turned offline sign-in off.
+   */
+  async deviceSession(actor: PosOutboxActor, dto: { staffId?: unknown; authVersion?: unknown }) {
+    if (!isDeviceToken(actor)) throw new ForbiddenException('Only a till can do this');
+    const staffId = typeof dto.staffId === 'string' ? dto.staffId.trim() : '';
+    if (!Types.ObjectId.isValid(staffId)) throw new BadRequestException('Staff id is not valid');
+    const authVersion = Number(dto.authVersion);
+    if (!Number.isInteger(authVersion) || authVersion < 0) throw new BadRequestException('authVersion is required');
+
+    const device = await this.assertDeviceHub(actor.deviceId, actor.hubId);
+    const hub = await this.getHub(actor.hubId);
+    if (hub.pos_offline_sign_in === false) throw new ForbiddenException(DEVICE_SESSION_REFUSED.disabled);
+
+    const signIns = device.staff_sign_ins;
+    const raw = signIns instanceof Map ? signIns.get(staffId) : signIns?.[staffId];
+    const lastSignIn = raw ? new Date(raw).getTime() : NaN;
+    if (!Number.isFinite(lastSignIn) || Date.now() - lastSignIn > DEVICE_SESSION_WINDOW_MS) {
+      throw new ForbiddenException(DEVICE_SESSION_REFUSED.notSeen);
+    }
+
+    const user = await this.userModel.findById(staffId).populate('role');
+    if (!user || user.is_active === false) throw new ForbiddenException(DEVICE_SESSION_REFUSED.inactive);
+    const isHere = refId(user.hub) === String(hub._id) || refId(hub.hub_manager) === String(user._id);
+    const mapped = this.toStaff(user, (user.role as RoleDoc | undefined)?.name, String(hub._id));
+    if (!isHere || !mapped) throw new ForbiddenException(DEVICE_SESSION_REFUSED.moved);
+    if ((user.auth_version ?? 0) !== authVersion) throw new ForbiddenException(DEVICE_SESSION_REFUSED.changed);
+
+    return this.pinSession(user, mapped, hub, actor.deviceId);
   }
 
   /**

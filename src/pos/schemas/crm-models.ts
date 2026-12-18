@@ -30,6 +30,8 @@ export const HubSchema = new Schema(
   {
     hub_name: String,
     pos_manual_payment_confirmation: { type: Boolean, default: false },
+    // Offline mode phase 2: tills here let people who signed in online sign in offline (offlineSignIn).
+    pos_offline_sign_in: { type: Boolean, default: true },
     hub_address: String,
     hub_phone: String,
     hub_manager: { type: Schema.Types.ObjectId, ref: 'User' },

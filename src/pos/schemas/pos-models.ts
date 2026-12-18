@@ -81,6 +81,9 @@ export const PosDeviceSchema = new Schema(
     sync_public_key: String,
     // Set when a till with an old local id registered again and was given a new id.
     replaced_by: String,
+    // Offline mode phase 2: staff id -> their last online PIN sign-in on this till.
+    // POST /pos/auth/device-session only upgrades people who signed in here recently.
+    staff_sign_ins: { type: Map, of: Date, default: undefined },
   },
   { collection: 'pos_devices', timestamps: true },
 );

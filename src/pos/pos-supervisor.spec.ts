@@ -124,6 +124,19 @@ describe('supervisor PIN approval', () => {
       .rejects.toThrow(BadRequestException);
   });
 
+  it('says a deactivated supervisor is deactivated only when the PIN is right', async () => {
+    users['ada.manager'].is_active = false;
+    try {
+      await expect(service.verifySupervisor(session, { username: 'ada.manager', pin: '1111' }))
+        .rejects.toThrow(UnauthorizedException);
+      const refused = await service.verifySupervisor(session, { username: 'ada.manager', pin: '4826' }).catch((e) => e);
+      expect(refused).toBeInstanceOf(ForbiddenException);
+      expect(refused.getResponse()).toMatchObject({ code: 'staff_inactive' });
+    } finally {
+      users['ada.manager'].is_active = true;
+    }
+  });
+
   it('rejects a manager from another location', async () => {
     await expect(service.verifySupervisor(session, { username: 'far.manager', pin: '4826' }))
       .rejects.toThrow(ForbiddenException);
