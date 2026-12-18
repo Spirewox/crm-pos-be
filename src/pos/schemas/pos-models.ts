@@ -49,6 +49,8 @@ export const PosStockCountSchema = new Schema(
     device_id: String,
     counts: { type: Schema.Types.Mixed, default: {} },
     counted_by: String,
+    // The staff member who counted (counted_by is their name as the till showed it).
+    counted_by_user: { type: Schema.Types.ObjectId, ref: 'User' },
     counted_at: Date,
     variances: { type: Schema.Types.Mixed, default: {} },
     expected_product_count: Number,
@@ -74,6 +76,9 @@ export const PosDeviceSchema = new Schema(
     credential_backed_up: Boolean,
     // 'device-key' (Android app, see pos/device-key.ts) or 'passkey'; unset on older passkey rows.
     key_type: String,
+    // Web tills: the WebCrypto P-256 key that signs device sync tokens (device-key.ts format).
+    // App tills sign sync with their device key (public_key) instead.
+    sync_public_key: String,
     // Set when a till with an old local id registered again and was given a new id.
     replaced_by: String,
   },
@@ -95,7 +100,7 @@ export const PosEnrollmentCodeSchema = new Schema(
 export const PosWebauthnChallengeSchema = new Schema(
   {
     device_id: { type: String, required: true, index: true },
-    kind: { type: String, enum: ['registration', 'authentication'], required: true },
+    kind: { type: String, enum: ['registration', 'authentication', 'sync'], required: true },
     challenge: { type: String, required: true },
     expires_at: { type: Date, required: true },
     // Registration only: the old local id this registration replaces (see registrationOptions).

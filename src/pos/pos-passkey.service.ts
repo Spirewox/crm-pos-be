@@ -49,6 +49,8 @@ type DeviceDoc = {
   credential_backed_up?: boolean;
   /** 'device-key' for the Android app's key (./device-key.ts); unset or 'passkey' for WebAuthn. */
   key_type?: string;
+  /** Web tills: the WebCrypto key that signs device sync tokens. */
+  sync_public_key?: string;
   save: () => Promise<unknown>;
 };
 
@@ -168,7 +170,7 @@ export class PosPasskeyService {
     return row;
   }
 
-  private async saveChallenge(deviceId: string, kind: 'registration' | 'authentication', challenge: string, replaces?: string) {
+  private async saveChallenge(deviceId: string, kind: 'registration' | 'authentication' | 'sync', challenge: string, replaces?: string) {
     const expires_at = new Date(Date.now() + CHALLENGE_TTL_MS);
     await this.challengeModel.findOneAndUpdate(
       { device_id: deviceId, kind },
@@ -181,7 +183,7 @@ export class PosPasskeyService {
     return (await this.takeChallengeRow(deviceId, kind)).challenge;
   }
 
-  private async takeChallengeRow(deviceId: string, kind: 'registration' | 'authentication') {
+  private async takeChallengeRow(deviceId: string, kind: 'registration' | 'authentication' | 'sync') {
     const row = await this.challengeModel.findOneAndDelete({ device_id: deviceId, kind });
     if (!row || new Date(row.expires_at).getTime() < Date.now()) {
       throw new ForbiddenException('The till unlock expired. Try again.');
@@ -376,6 +378,56 @@ export class PosPasskeyService {
     });
     await this.saveChallenge(id, 'authentication', options.challenge);
     return { legacy: false as const, options };
+  }
+
+  /**
+   * The key a till signs device sync tokens with: a web till's registered sync key, else an
+   * app till's device key. Passkey tills without a sync key have none.
+   */
+  private syncKeyOf(device: Pick<DeviceDoc, 'key_type' | 'public_key' | 'sync_public_key'>) {
+    if (device.sync_public_key) return device.sync_public_key;
+    return device.key_type === DEVICE_KEY_TYPE ? device.public_key ?? null : null;
+  }
+
+  /** A one-use challenge for a device sync token (see device-key.ts, purpose `sync`). */
+  async syncOptions(deviceId: string) {
+    const id = deviceId.trim();
+    const device = id ? await this.deviceModel.findOne({ device_id: id, revoked: { $ne: true } }).lean() : null;
+    if (!device) throw new ForbiddenException('This till is not registered');
+    if (!this.syncKeyOf(device)) throw new ForbiddenException('This till has no sync key');
+    const challenge = randomBytes(32).toString('base64url');
+    await this.saveChallenge(id, 'sync', challenge);
+    return { challenge };
+  }
+
+  /** Checks a sync signature over the till's latest sync challenge (spent either way). Returns the till. */
+  async verifySyncSignature(deviceId: string, signature: unknown) {
+    const id = deviceId.trim();
+    const device = id ? await this.deviceModel.findOne({ device_id: id, revoked: { $ne: true } }) : null;
+    if (!device) throw new ForbiddenException('This till is not registered');
+    const key = this.syncKeyOf(device);
+    if (!key) throw new ForbiddenException('This till has no sync key');
+    const { challenge } = await this.takeChallengeRow(id, 'sync');
+    if (!verifyDeviceKeySignature(key, 'sync', id, challenge, signature)) {
+      throw new ForbiddenException('This till could not be verified for sync');
+    }
+    device.last_seen = new Date();
+    await device.save();
+    return device;
+  }
+
+  /** A web till registers (or replaces) the WebCrypto key it signs sync tokens with. */
+  async registerSyncKey(deviceId: string, hubId: string, publicKey: unknown) {
+    if (typeof publicKey !== 'string' || !deviceKeyObject(publicKey)) {
+      throw new BadRequestException('The sync key is not valid');
+    }
+    const device = await this.deviceModel.findOneAndUpdate(
+      { device_id: deviceId, hub: new Types.ObjectId(hubId), revoked: { $ne: true } },
+      { $set: { sync_public_key: publicKey } },
+      { returnDocument: 'after' },
+    );
+    if (!device) throw new ForbiddenException('This till is not registered');
+    return { ok: true as const };
   }
 
   async verifyAssertion(deviceId: string, response: TillAssertion) {

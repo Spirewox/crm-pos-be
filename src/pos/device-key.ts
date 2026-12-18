@@ -19,7 +19,12 @@
 import { createHash, createPublicKey, verify, type KeyObject } from 'crypto';
 
 export const DEVICE_KEY_TYPE = 'device-key';
-export type DeviceKeyPurpose = 'register' | 'unlock';
+/**
+ * `sync` signs for a device sync token, so the till can send its outbox with no
+ * one signed in. Web tills sign it with a WebCrypto key of their own (registered
+ * with POST /pos/devices/sync-key), since their passkey needs a person to tap.
+ */
+export type DeviceKeyPurpose = 'register' | 'unlock' | 'sync';
 
 /** What the app sends with a sign-in in place of a WebAuthn assertion. */
 export type DeviceKeyAssertion = {

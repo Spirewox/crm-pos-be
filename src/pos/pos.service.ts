@@ -14,12 +14,14 @@ import { JwtService } from '@nestjs/jwt';
 import { Model, Types } from 'mongoose';
 import Redis from 'ioredis';
 import * as bcrypt from 'bcryptjs';
-import type { PosJwtPayload } from './pos-auth';
+import { isDeviceToken, type PosDeviceJwtPayload, type PosJwtPayload, type PosOutboxActor } from './pos-auth';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 
 const POS_ROLES = new Set(['cashier', 'hub_manager']);
 const PIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const PIN_ATTEMPT_LIMIT = 8;
+/** How long a device sync token lasts (seconds). The till asks for a new one when it runs out. */
+const DEVICE_SYNC_TOKEN_TTL_S = 24 * 60 * 60;
 /** Permissions each till role holds fully, mirroring the till's permission matrix. */
 const POS_FULL_PERMISSIONS: Record<'cashier' | 'manager', readonly string[]> = {
   cashier: [],
@@ -253,7 +255,7 @@ export class PosService implements OnModuleDestroy {
     return device;
   }
 
-  private assertJwtHub(user: PosJwtPayload, hubId?: string) {
+  private assertJwtHub(user: PosOutboxActor, hubId?: string) {
     const target = hubId || user.hubId;
     if (!target) throw new BadRequestException('hubId is required');
     if (user.hubId && target !== user.hubId) {
@@ -567,6 +569,63 @@ export class PosService implements OnModuleDestroy {
       { expiresIn: '12h' },
     );
     return { staff: mapped, token, location: this.mapLocation(hub) };
+  }
+
+  /**
+   * A device sync token: the till proves it holds its sync key (device-key.ts, purpose `sync`)
+   * and gets a token, scoped to itself and its bound location, that only the outbox
+   * endpoints accept (see AllowDeviceToken). No one is signed in with it.
+   */
+  async syncToken(dto: { deviceId?: string; signature?: unknown }) {
+    const deviceId = String(dto.deviceId || '').trim();
+    const device = await this.passkeys.verifySyncSignature(deviceId, dto.signature);
+    const hub = await this.getHub(String(device.hub));
+    const expiresAt = new Date(Date.now() + DEVICE_SYNC_TOKEN_TTL_S * 1000);
+    const token = this.jwt.sign(
+      {
+        sub: `device:${deviceId}`,
+        role: 'device',
+        hubId: String(hub._id),
+        ownershipType: hub.ownership_type ?? null,
+        deviceId,
+      } satisfies PosDeviceJwtPayload,
+      { expiresIn: DEVICE_SYNC_TOKEN_TTL_S },
+    );
+    return { token, expiresAt: expiresAt.toISOString() };
+  }
+
+  /** A signed-in web till registers the WebCrypto key it signs sync tokens with. */
+  async registerSyncKey(user: PosJwtPayload, body: { publicKey?: unknown }) {
+    if (!user.deviceId) throw new ForbiddenException('This till is not registered');
+    return this.passkeys.registerSyncKey(user.deviceId, user.hubId, body.publicKey);
+  }
+
+  /**
+   * Who an outbox record says did it. A device token names no one, so the record must;
+   * either way the person must belong to this till's location (its staff or its manager).
+   * Inactive staff still pass: records they made before deactivation must still sync.
+   * Returns the person's id, or undefined when a signed-in session leaves it out.
+   */
+  private async outboxActor(user: PosOutboxActor, hubId: string, personId: unknown) {
+    const id = typeof personId === 'string' ? personId.trim() : '';
+    if (!id) {
+      if (isDeviceToken(user)) throw new BadRequestException('Each record must name the staff member who made it');
+      return undefined;
+    }
+    if (!Types.ObjectId.isValid(id)) {
+      // Signed-in sessions ignored ids that aren't staff ids before; keep that for older tills.
+      if (isDeviceToken(user)) throw new BadRequestException('Staff id is not valid');
+      return undefined;
+    }
+    if (!isDeviceToken(user) && id === user.sub) return id;
+    const [person, hub] = await Promise.all([
+      this.userModel.findById(id).lean(),
+      this.hubModel.findById(oid(hubId, 'hubId')).lean(),
+    ]);
+    if (!person || !hub || (refId(person.hub) !== String(hub._id) && refId(hub.hub_manager) !== id)) {
+      throw new ForbiddenException('That staff member is not assigned to this location');
+    }
+    return id;
   }
 
   async catalog(hubId: string, deviceId?: string, rawLimit?: string, cursor?: string) {
@@ -1293,12 +1352,13 @@ export class PosService implements OnModuleDestroy {
     return { data: created };
   }
 
-  async upsertShift(user: PosJwtPayload, payload: Record<string, any>) {
+  async upsertShift(user: PosOutboxActor, payload: Record<string, any>) {
     const hubId = this.assertJwtHub(user, payload.hubId || user.hubId);
     if (!user.deviceId || (payload.deviceId && payload.deviceId !== user.deviceId)) {
       throw new ForbiddenException('Session is scoped to another till');
     }
     await this.requireBoundDevice(user.deviceId, hubId);
+    const cashierId = await this.outboxActor(user, hubId, payload.cashierId);
     const clientId = String(payload.id || payload.clientShiftId || '').trim();
     if (!clientId) throw new BadRequestException('shift id is required');
     const doc = await this.shiftModel.findOneAndUpdate(
@@ -1307,7 +1367,7 @@ export class PosService implements OnModuleDestroy {
         $set: {
           hub: oid(hubId, 'hubId'),
           device_id: payload.deviceId,
-          cashier: Types.ObjectId.isValid(payload.cashierId) ? oid(payload.cashierId) : undefined,
+          cashier: cashierId ? oid(cashierId) : undefined,
           cashier_name: payload.cashierName,
           opened_at: payload.openedAt ? new Date(payload.openedAt) : new Date(),
           closed_at: payload.closedAt ? new Date(payload.closedAt) : undefined,
@@ -1332,12 +1392,13 @@ export class PosService implements OnModuleDestroy {
     return { data: rows };
   }
 
-  async upsertAssist(user: PosJwtPayload, payload: Record<string, any>) {
+  async upsertAssist(user: PosOutboxActor, payload: Record<string, any>) {
     const hubId = this.assertJwtHub(user, payload.hubId || user.hubId);
     if (!user.deviceId || (payload.deviceId && payload.deviceId !== user.deviceId)) {
       throw new ForbiddenException('Session is scoped to another till');
     }
     await this.requireBoundDevice(user.deviceId, hubId);
+    const cashierId = await this.outboxActor(user, hubId, payload.cashierId);
     const clientId = String(payload.id || payload.clientAssistId || '').trim();
     if (!clientId) throw new BadRequestException('assist id is required');
     const doc = await this.assistModel.findOneAndUpdate(
@@ -1347,7 +1408,7 @@ export class PosService implements OnModuleDestroy {
           hub: oid(hubId, 'hubId'),
           device_id: payload.deviceId,
           shift_id: payload.shiftId,
-          cashier: Types.ObjectId.isValid(payload.cashierId) ? oid(payload.cashierId) : undefined,
+          cashier: cashierId ? oid(cashierId) : undefined,
           cashier_name: payload.cashierName,
           type: payload.type,
           urgent: !!payload.urgent,
@@ -1375,16 +1436,17 @@ export class PosService implements OnModuleDestroy {
     return { data: rows };
   }
 
-  async patchAssist(user: PosJwtPayload, clientAssistId: string, payload: Record<string, any>) {
+  async patchAssist(user: PosOutboxActor, clientAssistId: string, payload: Record<string, any>) {
     return this.upsertAssist(user, { ...payload, id: clientAssistId });
   }
 
-  async upsertStockCount(user: PosJwtPayload, payload: Record<string, any>) {
+  async upsertStockCount(user: PosOutboxActor, payload: Record<string, any>) {
     const hubId = this.assertJwtHub(user, payload.hubId || user.hubId);
     if (!user.deviceId || (payload.deviceId && payload.deviceId !== user.deviceId)) {
       throw new ForbiddenException('Session is scoped to another till');
     }
     await this.requireBoundDevice(user.deviceId, hubId);
+    const countedById = await this.outboxActor(user, hubId, payload.countedById);
     const day = String(payload.day || payload.id || '').trim();
     if (!day) throw new BadRequestException('day is required');
     const counts: Record<string, number> = payload.counts || {};
@@ -1404,6 +1466,7 @@ export class PosService implements OnModuleDestroy {
         $set: {
           counts,
           counted_by: payload.countedBy,
+          ...(countedById ? { counted_by_user: oid(countedById) } : {}),
           counted_at: payload.countedAt ? new Date(payload.countedAt) : new Date(),
           variances,
           expected_product_count: products.length,

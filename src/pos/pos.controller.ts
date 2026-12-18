@@ -3,7 +3,7 @@ import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 import type { RegistrationResponseJSON } from '@simplewebauthn/server';
-import { PosJwtGuard, PosUser, type PosJwtPayload } from './pos-auth';
+import { AllowDeviceToken, PosJwtGuard, PosUser, type PosJwtPayload, type PosOutboxActor } from './pos-auth';
 import { PosService } from './pos.service';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
@@ -129,6 +129,25 @@ export class PosController {
     return this.passkeys.authenticationOptions(String(body.deviceId || ''));
   }
 
+  /** A challenge for a device sync token (device-key.ts, purpose `sync`). */
+  @Post('devices/sync/options')
+  syncOptions(@Body() body: { deviceId?: string }) {
+    return this.passkeys.syncOptions(String(body.deviceId || ''));
+  }
+
+  /** A device sync token: lets the till send its outbox with no one signed in. */
+  @Post('devices/sync/token')
+  syncToken(@Body() body: { deviceId?: string; signature?: unknown }) {
+    return this.posService.syncToken(body);
+  }
+
+  /** Web tills: register (or replace) the WebCrypto key that signs device sync tokens. */
+  @UseGuards(PosJwtGuard)
+  @Post('devices/sync-key')
+  registerSyncKey(@PosUser() user: PosJwtPayload, @Body() body: { publicKey?: unknown }) {
+    return this.posService.registerSyncKey(user, body);
+  }
+
   @Post('devices/bind')
   bindDevice(
     @Body() body: { deviceId?: string; hubId?: string; storeId?: string; label?: string },
@@ -217,8 +236,9 @@ export class PosController {
   }
 
   @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
   @Post('shifts')
-  upsertShift(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) {
+  upsertShift(@PosUser() user: PosOutboxActor, @Body() body: Record<string, unknown>) {
     return this.posService.upsertShift(user, body);
   }
 
@@ -229,8 +249,9 @@ export class PosController {
   }
 
   @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
   @Post('assists')
-  upsertAssist(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) {
+  upsertAssist(@PosUser() user: PosOutboxActor, @Body() body: Record<string, unknown>) {
     return this.posService.upsertAssist(user, body);
   }
 
@@ -241,9 +262,10 @@ export class PosController {
   }
 
   @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
   @Patch('assists/:clientAssistId')
   patchAssist(
-    @PosUser() user: PosJwtPayload,
+    @PosUser() user: PosOutboxActor,
     @Param('clientAssistId') clientAssistId: string,
     @Body() body: Record<string, unknown>,
   ) {
@@ -251,8 +273,9 @@ export class PosController {
   }
 
   @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
   @Post('stock-counts')
-  upsertStockCount(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) {
+  upsertStockCount(@PosUser() user: PosOutboxActor, @Body() body: Record<string, unknown>) {
     return this.posService.upsertStockCount(user, body);
   }
 

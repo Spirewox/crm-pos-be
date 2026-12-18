@@ -310,3 +310,77 @@ describe('PosPasskeyService with an Android app till', () => {
     ).rejects.toThrow('This till could not be unlocked');
   });
 });
+
+describe('device sync tokens', () => {
+  it('refuses a sync signature as an unlock, and an unlock signature as sync', () => {
+    const key = appKey();
+    const sync = key.sign('sync', 'till-1', 'c');
+    const unlock = key.sign('unlock', 'till-1', 'c');
+    expect(verifyDeviceKeySignature(key.publicKey, 'sync', 'till-1', 'c', sync)).toBe(true);
+    expect(verifyDeviceKeySignature(key.publicKey, 'unlock', 'till-1', 'c', sync)).toBe(false);
+    expect(verifyDeviceKeySignature(key.publicKey, 'sync', 'till-1', 'c', unlock)).toBe(false);
+    expect(verifyDeviceKeySignature(key.publicKey, 'register', 'till-1', 'c', sync)).toBe(false);
+  });
+
+  function service(device: any) {
+    const challenges = new Map<string, any>();
+    const svc: any = Object.create(PosPasskeyService.prototype);
+    const doc = () => device && Object.assign(device, { save: jest.fn(() => Promise.resolve(device)) });
+    svc.deviceModel = {
+      findOne: jest.fn(() => Object.assign(Promise.resolve(doc()), { lean: () => Promise.resolve(device) })),
+      findOneAndUpdate: jest.fn((f: any, u: any) =>
+        Promise.resolve(device && f.device_id === device.device_id && String(f.hub) === String(device.hub) ? Object.assign(device, u.$set) : null),
+      ),
+    };
+    svc.challengeModel = {
+      findOneAndUpdate: jest.fn((f: any, u: any) => {
+        challenges.set(`${f.device_id}:${f.kind}`, u.$set);
+        return Promise.resolve(null);
+      }),
+      findOneAndDelete: jest.fn((f: any) => {
+        const k = `${f.device_id}:${f.kind}`;
+        const row = challenges.get(k);
+        challenges.delete(k);
+        return Promise.resolve(row ?? null);
+      }),
+    };
+    return svc;
+  }
+
+  it('lets an app till sign for sync with its device key, once per challenge', async () => {
+    const key = appKey();
+    const svc = service({ device_id: 'till-1', hub: 'h', key_type: 'device-key', public_key: key.publicKey, credential_id: 'dk_x' });
+    const { challenge } = await svc.syncOptions('till-1');
+    const signature = key.sign('sync', 'till-1', challenge);
+    await expect(svc.verifySyncSignature('till-1', signature)).resolves.toMatchObject({ device_id: 'till-1' });
+    await expect(svc.verifySyncSignature('till-1', signature)).rejects.toThrow('expired');
+  });
+
+  it('refuses an unlock signature for a sync token', async () => {
+    const key = appKey();
+    const svc = service({ device_id: 'till-1', hub: 'h', key_type: 'device-key', public_key: key.publicKey });
+    const { challenge } = await svc.syncOptions('till-1');
+    await expect(svc.verifySyncSignature('till-1', key.sign('unlock', 'till-1', challenge))).rejects.toThrow(
+      'This till could not be verified for sync',
+    );
+  });
+
+  it('uses a web till’s registered sync key, not its passkey', async () => {
+    const syncKey = appKey();
+    const hub = '64b000000000000000000001';
+    const device = { device_id: 'web-1', hub, key_type: 'passkey', public_key: 'passkey-pk', credential_id: 'cred' };
+    const svc = service(device);
+    await expect(svc.syncOptions('web-1')).rejects.toThrow('This till has no sync key');
+    await expect(svc.registerSyncKey('web-1', hub, 'not a key')).rejects.toThrow('The sync key is not valid');
+    await expect(svc.registerSyncKey('web-1', hub, syncKey.publicKey)).resolves.toEqual({ ok: true });
+    const { challenge } = await svc.syncOptions('web-1');
+    await expect(svc.verifySyncSignature('web-1', syncKey.sign('sync', 'web-1', challenge))).resolves.toBeTruthy();
+    // Registering again replaces the key: the old one no longer signs.
+    const next = appKey();
+    await svc.registerSyncKey('web-1', hub, next.publicKey);
+    const again = await svc.syncOptions('web-1');
+    await expect(svc.verifySyncSignature('web-1', syncKey.sign('sync', 'web-1', again.challenge))).rejects.toThrow(
+      'could not be verified',
+    );
+  });
+});
