@@ -235,8 +235,11 @@ from the web till:
     reports as unregistered are deleted; other errors are logged as
     `pos_push_failed` and the token is kept.
 - **Versions.** `GET /pos/app/android` returns `minVersionCode`,
-  `latestVersionCode` and `updateUrl` from `POS_ANDROID_*`. Raise the minimum
-  when an API change would break older builds.
+  `latestVersionCode`, `latestVersionName`, `updateUrl`, `apkSha256`,
+  `apkSizeBytes` and `downloadUrl` from `POS_ANDROID_*`;
+  `GET /pos/app/android/download` redirects to the APK. Raise the minimum
+  when an API change would break older builds. See
+  [android-app-updates.md](android-app-updates.md) for how to publish a build.
 
 Passkeys need no code change: add the app's origin
 (`android:apk-key-hash:<base64url of the signing certificate SHA-256>`) to

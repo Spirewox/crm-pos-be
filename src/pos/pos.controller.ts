@@ -1,4 +1,4 @@
-import { Body, Controller, Get, GoneException, Inject, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, GoneException, Header, Inject, Param, Patch, Post, Query, Redirect, Req, UseGuards } from '@nestjs/common';
 import type { PspAuditService } from './psp-audit.service';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
@@ -9,7 +9,11 @@ import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
 import { CheckoutService } from './checkout.service';
 import { OfflineSalesService } from './offline-sales.service';
-import { androidAppVersion } from './app-version';
+import {
+  androidAppVersion,
+  androidDownloadRedirect,
+  publicApiOrigin,
+} from './app-version';
 
 export const REVERSALS_IN_CRM = 'Refunds and voids are done in the CRM';
 
@@ -26,8 +30,16 @@ export class PosController {
 
   /** Minimum and latest Android POS builds; no auth, the app checks it before sign-in. */
   @Get('app/android')
-  androidApp() {
-    return androidAppVersion();
+  androidApp(@Req() req: Request) {
+    return androidAppVersion(process.env, publicApiOrigin(req));
+  }
+
+  /** Stable APK address for tills and the web download page: a 302 to POS_ANDROID_UPDATE_URL, 404 when unset. */
+  @Get('app/android/download')
+  @Header('Cache-Control', 'no-store')
+  @Redirect()
+  androidDownload() {
+    return androidDownloadRedirect();
   }
 
   @Get('locations')
