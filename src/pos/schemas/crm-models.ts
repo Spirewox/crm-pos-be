@@ -100,7 +100,14 @@ export const SaleSchema = new Schema(
     notes: String,
     channel: { type: String, default: 'POS' },
     delivery_status: { type: String, default: 'N/A' },
+    // One method, or 'Mixed' when a till sale was paid in parts by more than one method (split payments).
     payment_type: String,
+    /** Each part of a till payment (split payments). Amounts in naira; methods in the CRM's names (a card is POS). */
+    payments: {
+      type: [new Schema({ method: String, amount: Number, reference: String, channel: String,
+        confirmed_by: Schema.Types.ObjectId, confirmed_by_name: String, at: Date }, { _id: false })],
+      default: undefined,
+    },
     payment_mode: { type: String, default: 'Full Payment' },
     amount_paid: { type: Number, default: 0 },
     due_date: Date,

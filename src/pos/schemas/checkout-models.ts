@@ -16,6 +16,10 @@ export const PosCheckoutSchema = new Schema({
   manual: Schema.Types.Mixed, review_reason: String,
   // Card/transfer payments sent for review in the CRM; see docs/payment-review.md.
   payment_review: Schema.Types.Mixed,
+  // Split payments (src/pos/payment-parts.ts): cash, reviewed and Moniepoint-paid parts. Unset on older checkouts.
+  parts: { type: [Schema.Types.Mixed], default: undefined },
+  // Live Moniepoint attempts the cashier took the money for another way; they no longer hold any amount.
+  superseded_attempts: { type: [String], default: undefined },
   transfer_grace_until: Date, transfer_remind_at: Date,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });

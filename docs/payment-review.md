@@ -18,7 +18,7 @@ payment_review: {
     id: string,                      // uuid
     client_submission_id: string,    // till-made, makes the submit request safe to retry
     method: 'Transfer' | 'Card' | 'Other',
-    amount_kobo: number,             // always the amount due now
+    amount_kobo: number,             // this part (split payments); before them, the amount due now
     reference?: string, note?: string,
     photo_key?: string, photo_type?: 'image/jpeg' | 'image/png' | 'image/webp',
     submitted_by: ObjectId, submitted_by_name: string, submitted_at: Date,
@@ -111,3 +111,43 @@ The CRM notifies everyone with `review_payments` who can see that hub (type `pay
 ## Moniepoint button lock (both tills)
 
 Each attempt in the checkout view now includes `createdAt`. While any Moniepoint attempt is `queued`, `pending` or `unknown` and was created less than 5 minutes ago, **Pay with Moniepoint** and "Send another payment request" are disabled. The till shows a countdown such as "Waiting for the customer to pay on the terminal · 4:12". The button comes back as soon as the attempt fails or is paid, or once the 5 minutes run out. After that, the backend's existing duplicate-payment warning still applies.
+
+## Split payments (specs/pos-split-payments.md)
+
+One checkout can be paid in parts, in any order, until the parts add up to `due_kobo` (the amount to collect now: the whole sale, a partial-credit sale's upfront amount, or a repayment). The maths is in `src/pos/payment-parts.ts`.
+
+### Parts
+
+`pos_checkouts.parts` (unset on checkouts made before split payments; those are read as one part):
+
+```ts
+{ id, client_part_id?, method: 'Cash' | 'Transfer' | 'Card' | 'Other', channel: 'manual' | 'moniepoint' | 'review',
+  amount_kobo, status: 'confirmed' | 'pending' | 'under_review' | 'rejected' | 'cancelled',
+  reference?, attempt_id?, review_submission_id?, account?, reason?, confirmed_at?, confirmed_by?, confirmed_by_name?, note? }
+```
+
+- **Cash** (`confirm-received` with `amountKobo` and `clientPartId`): a confirmed part.
+- **Review** (`payment-review`): an `under_review` part; its submission has `part_id`. Approval confirms the part, rejection marks it `rejected` (only that part reopens), cancel cancels the sale.
+- **Moniepoint** (`payment-attempts` with optional `amountKobo`, default what's still to pay): a live attempt (`queued`, `pending`, `unknown`, `review`) holds its amount and shows as a `pending` part. When Moniepoint pays, a confirmed part with `attempt_id` is stored. Cash or a review part may take over a live attempt when the customer paid another way (`superseded_attempts`); if that attempt pays after all while the other part is still under review, Moniepoint settles it, as before.
+
+`paid` = confirmed parts, `held` = pending + under review, `remaining = due − paid − held`. Every new part must be more than zero and no more than `remaining` (plus live Moniepoint attempts it takes over). The view adds `parts`, `paidKobo`, `heldKobo` and `remainingKobo`; `canConfirmReceived` and `canSubmitForReview` mean "money can still be taken".
+
+### Status
+
+- The checkout stays `awaiting` while money is still to be collected, even with a part under review. It goes to `payment_review` once nothing is left to collect and a part is with the reviewers (stock still held), and stays there after a rejection.
+- It completes when the confirmed parts add up to `due_kobo`. The sale's `payments` are the confirmed parts (`[{ method, amount (naira), reference, channel, confirmed_by, confirmed_by_name, at }]`, a card is `POS`); `payment_type` is the one method or `'Mixed'`. A repayment adds one credit payment per part and lowers the credit by the total.
+- More than one submission can be open at once. `payment_review.state` is `waiting` while any is undecided, `rejected` while a rejected part is still to pay, otherwise `approved` (or `cancelled`).
+- **CRM decision write:** the guard becomes `status: { $in: ['awaiting', 'review', 'payment_review'] }` with the chosen submission undecided; the worker applies decisions on checkouts in any of those statuses.
+- The cashier can't cancel once any part is confirmed or under review.
+- Receipts list one payment per part; a part still under review carries `status: 'under_review'`. A receipt with more than one part has `receiptPayment.provider: 'split'`.
+
+### Cash to give back
+
+When a reviewer cancels a sale that already has confirmed parts, the POS worker writes one record per checkout to `pos_cash_to_give_back` for the CRM's refund process:
+
+```ts
+{ checkout, hub, client_sale_id, kind, customer, customer_name, cashier, cashier_name, total_kobo, amount_kobo,
+  parts: [{ method, channel, amount_kobo, reference, confirmed_at, confirmed_by_name }],
+  cancelled_by, cancelled_by_name, reason, status: 'open' | 'given_back', created_at, updated_at,
+  given_back_by?, given_back_by_name?, given_back_at?, given_back_note? }   // the given_back fields are set by the CRM
+```

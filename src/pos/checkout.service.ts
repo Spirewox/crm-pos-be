@@ -15,6 +15,10 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 import { checkReceiptPhoto, receiptPhotoKey, storeReceiptPhoto, type UploadedPhoto } from './payment-review-photo';
 import { safeMessage } from './payment-trace';
+import { allParts, fitPart, partTotals, partsView, receiptPayments, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
+
+/** Reviewer-cancelled split sales whose money was already taken; the CRM gives it back (refunds are CRM-only). */
+export const CASH_TO_GIVE_BACK = 'pos_cash_to_give_back';
 
 const TRANSFER_GRACE_MS = 5 * 60_000;
 const ACTIVE = ['queued', 'pending', 'unknown', 'review'];
@@ -34,20 +38,22 @@ const REVIEW_METHODS = ['Transfer', 'Card', 'Other'];
 const OPEN_REVIEW_STATES = ['waiting', 'deciding', 'rejected'];
 const SEND_FOR_REVIEW = 'Send card, transfer and other payments for review';
 const text = (value: unknown, max: number) => String(value ?? '').trim().slice(0, max);
-const canSubmitForReview = (row: any) => row.due_kobo > 0 &&
-  (['awaiting', 'review'].includes(row.status) || (row.status === 'payment_review' && row.payment_review?.state === 'rejected'));
-const paymentsFor = (row: any, method: string, reference?: string) => {
-  const payments: any[] = row.due_kobo ? [{ method, amount: row.due_kobo, reference }] : [];
-  if (row.credit_kobo > 0) payments.push({ method: 'Credit', amount: row.credit_kobo });
-  return payments;
-};
+/**
+ * Split payments: money can still be taken while the checkout is open. A checkout goes to `payment_review`
+ * once nothing is left to collect and a part is with the reviewers; a rejected part reopens it there.
+ */
+const COLLECTING = ['awaiting', 'review', 'payment_review'];
+const collecting = (row: any) => row.due_kobo > 0 && COLLECTING.includes(row.status) && row.payment_review?.state !== 'deciding';
+/** Room for a new cash or review part, including live Moniepoint attempts it may take over. */
+const roomFor = (totals: PartTotals) => totals.remainingKobo + totals.replaceableKobo;
+const partId = () => randomUUID();
 const DECIDED = { approve: 'approved', reject: 'rejected', cancel: 'cancelled' } as const;
 const reviewView = (review: any) => review ? {
   state: review.state, error: review.error || null,
   submissions: (review.submissions || []).map((s: any) => ({ id: s.id, method: s.method, amountKobo: s.amount_kobo,
     reference: s.reference || null, note: s.note || null, hasPhoto: Boolean(s.photo_key), submittedAt: s.submitted_at,
     submittedByName: s.submitted_by_name || null, decision: s.decision || null, decisionReason: s.decision_reason || null,
-    decidedAt: s.decided_at || null, decidedByName: s.decided_by_name || null })),
+    decidedAt: s.decided_at || null, decidedByName: s.decided_by_name || null, partId: s.part_id || null })),
 } : null;
 
 @Injectable()
@@ -173,15 +179,52 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return this.view(row);
   }
 
+  /** The checkout's parts (with its live Moniepoint attempts) and what's paid, held and still to pay. */
+  private async parts(row: any): Promise<{ parts: PaymentPart[]; totals: PartTotals }> {
+    const attempts = await this.model('PosPaymentAttempt').find({ checkout: row._id, status: { $in: ACTIVE } })
+      .select('status amount_kobo merchant_reference method createdAt').lean();
+    const parts = allParts(row, attempts as any[]);
+    return { parts, totals: partTotals(row.due_kobo || 0, parts) };
+  }
+
+  /** Stores the parts of a checkout from before split payments, so they can be changed. */
+  private ensureParts(row: any): PaymentPart[] {
+    if (!Array.isArray(row.parts)) {
+      row.parts = storedParts(row);
+      for (const s of row.payment_review?.submissions || []) {
+        const part = row.parts.find((p: PaymentPart) => p.review_submission_id === s.id);
+        if (part) s.part_id = part.id;
+      }
+      if (row.payment_review) row.markModified('payment_review');
+    }
+    row.markModified('parts');
+    return row.parts;
+  }
+
+  /** Takes over live Moniepoint attempts for money the customer paid another way. */
+  private async supersede(row: any, attemptIds: string[]) {
+    if (!attemptIds.length) return;
+    row.superseded_attempts = [...new Set([...(row.superseded_attempts || []), ...attemptIds])];
+    row.markModified('superseded_attempts');
+    // A request not yet sent never reaches the terminal.
+    const queued = await this.model('PosPaymentAttempt').find({ _id: { $in: attemptIds }, status: 'queued' }).select('_id terminal_lock');
+    for (const attempt of queued) await this.closeUnsentAttempt(attempt, 'The customer paid this part another way.');
+  }
+
   async view(row: any) {
     const attempts = await this.model('PosPaymentAttempt').find({ checkout: row._id }).sort({ createdAt: 1 }).lean();
+    const parts = allParts(row, attempts as any[]);
+    const totals = partTotals(row.due_kobo || 0, parts);
+    const open = collecting(row) && roomFor(totals) > 0;
     return { id: String(row._id), clientSaleId: row.client_sale_id, kind: row.kind, customerId: String(row.customer), customerName: row.customer_name,
       cashierId: String(row.cashier), cashierName: row.cashier_name,
       status: row.status, paymentMode: row.mode, totalKobo: row.total_kobo, dueKobo: row.due_kobo, creditKobo: row.credit_kobo,
       transferGraceUntil: row.transfer_grace_until ?? null, dueDate: row.due_date, receipt: row.receipt || null, reviewReason: row.review_reason || null, createdAt: row.createdAt,
+      // Split payments: every part so far, and what is paid, held (Moniepoint waiting or under review) and still to pay.
+      parts: partsView(parts), paidKobo: totals.paidKobo, heldKobo: totals.heldKobo, remainingKobo: totals.remainingKobo,
       // Cash only; card, transfer and other payments go to payment review.
-      canConfirmReceived: ['awaiting', 'review'].includes(row.status) && row.due_kobo > 0,
-      canSubmitForReview: canSubmitForReview(row),
+      canConfirmReceived: open,
+      canSubmitForReview: open,
       paymentReview: reviewView(row.payment_review),
       attempts: attempts.map(a => ({ id: String(a._id), clientAttemptId: a.client_attempt_id, reference: a.merchant_reference, providerReference: a.provider_reference, providerPaidAt: a.provider_paid_at, provider: a.provider,
         method: a.method, status: a.status, amountKobo: a.amount_kobo, payableKobo: a.payable_kobo ?? null,
@@ -200,7 +243,8 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   /** Checkouts waiting for, being decided in, or rejected by payment review (cashier: own; manager: hub). */
   async openReviews(user: PosJwtPayload) {
     await this.actor(user);
-    const rows = await this.model('PosCheckout').find({ hub: user.hubId, status: 'payment_review',
+    // A part can be with the reviewers while the cashier is still collecting the rest.
+    const rows = await this.model('PosCheckout').find({ hub: user.hubId, status: { $in: COLLECTING },
       'payment_review.state': { $in: OPEN_REVIEW_STATES }, ...(user.role === 'manager' ? {} : { cashier: user.sub }) })
       .sort({ 'payment_review.updated_at': -1 }).limit(100);
     return { data: await Promise.all(rows.map(row => this.view(row))) };
@@ -247,12 +291,22 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     if (!options.methods.find(m => m.id === provider)?.available) throw new ServiceUnavailableException('This provider is not configured for this till');
     const config = checkoutConfiguration(), mapping = config.terminals[user.deviceId!];
     const queuedDispatch = queuedPaymentDispatchEnabled();
+    if (input.amountKobo != null) money(input.amountKobo);
     const created = await this.atomic(async () => {
       const row = await this.lock(checkout._id);
       if (await findPrevious()) return false;
-      if (!['awaiting', 'review'].includes(row.status)) throw new ConflictException('Checkout is already closed');
-      const active = await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: ACTIVE } });
-      if (active && input.acknowledgeDuplicateRisk !== true) throw new ConflictException('An earlier payment may still arrive. Confirm the duplicate-payment warning before switching.');
+      if (!collecting(row)) throw new ConflictException('Checkout is already closed');
+      const { parts, totals } = await this.parts(row);
+      const live = parts.some(p => p.status === 'pending' && p.channel === 'moniepoint');
+      const acknowledged = input.acknowledgeDuplicateRisk === true;
+      if (live && !acknowledged) throw new ConflictException('An earlier payment may still arrive. Confirm the duplicate-payment warning before switching.');
+      // Split payments: a Moniepoint part is for what's still to pay, or a smaller amount the cashier typed.
+      // A confirmed switch takes over the earlier live request, as before.
+      const amount = input.amountKobo != null ? input.amountKobo : totals.remainingKobo || (acknowledged ? roomFor(totals) : 0);
+      const fit = fitPart(row.due_kobo, parts, amount, acknowledged);
+      if (!fit.ok) throw new BadRequestException(fit.reason);
+      await this.supersede(row, fit.replace);
+      if (fit.replace.length) await row.save();
       const attemptId = new Types.ObjectId();
       await this.model('PosPaymentAttempt').create([{
         _id: attemptId, checkout: row._id, client_attempt_id: clientId, merchant_reference: `MP-${attemptId}`,
@@ -260,7 +314,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         account_snapshot: config.accounts[mapping.accountKey],
         terminal_serial: mapping.terminalSerial,
         dispatch_actor: user.sub, dispatch_role: user.role, dispatch_device: user.deviceId,
-        amount_kobo: row.due_kobo, payable_kobo: row.due_kobo,
+        amount_kobo: amount, payable_kobo: amount,
         fee_kobo: 0, status: 'queued',
         next_check: new Date(Date.now() + (bullmqReconciliationEnabled() && !queuedDispatch ? 15_000 : 0)),
       }]);
@@ -461,7 +515,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         // response code and no known card method is the observed expiry signal.
         if (current.provider === 'moniepoint' && event.terminalCancelled && event.method !== 'Card' &&
           Date.now() - +new Date(current.createdAt) >= TRANSFER_GRACE_MS - 15_000 &&
-          row.kind === 'sale' && row.mode === 'full_payment' && row.status === 'awaiting' && !row.transfer_grace_until) {
+          row.kind === 'sale' && row.mode === 'full_payment' && row.status === 'awaiting' && !row.transfer_grace_until &&
+          // Only a request for the whole sale, with no other part taken: a split sale is never turned into credit.
+          current.amount_kobo === row.due_kobo && !(row.superseded_attempts || []).includes(String(current._id)) &&
+          !storedParts(row).some(p => ['confirmed', 'under_review'].includes(p.status))) {
           row.transfer_grace_until = new Date(Date.now() + TRANSFER_GRACE_MS);
           await row.save();
         }
@@ -493,54 +550,161 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       current.status = 'paid'; await current.save();
       if (current.terminal_lock) await this.model('PosTerminalLock').deleteOne({ _id: current.terminal_lock, attempt: current._id });
       if (otherTransaction) return paidReview('More than one provider transaction paid the same request');
+      const attemptId = String(current._id);
+      const counted = storedParts(row).some(p => p.attempt_id === attemptId && p.status === 'confirmed');
       if (row.status === 'completed') {
-        if (row.settled_attempt === String(current._id)) return null;
+        if (row.settled_attempt === attemptId || counted) return null;
         return paidReview('Additional payment arrived after another collection completed this checkout');
       }
       if (row.status === 'cancelled') return paidReview('Payment arrived after cancellation');
+      if (counted) return null;
       if (row.kind === 'repayment') {
         const credit = await this.model('CreditRecord').findById(row.credit);
         if (!credit || ['Clear', 'Voided'].includes(credit.status) || kobo(credit.amount_owed) < row.due_kobo) return paidReview('Outstanding credit changed before this payment arrived');
       }
-      await this.complete(row, current, 'provider', event.method);
+      if (!(await this.takeMoniepointPart(row, current, event.method))) {
+        return paidReview('Additional payment arrived after another collection completed this checkout');
+      }
+      await this.settle(row, 'provider', current);
       return null;
     });
   }
 
+  /**
+   * Records a paid Moniepoint attempt as a confirmed part. If the cashier had already taken that money another
+   * way and it's still with the reviewers, Moniepoint settles it instead (as before split payments): those
+   * review parts stop counting. Returns false when the money doesn't fit, so it goes to reconciliation.
+   */
+  private async takeMoniepointPart(row: any, attempt: any, method?: string) {
+    const parts = this.ensureParts(row), attemptId = String(attempt._id);
+    const wasSuperseded = (row.superseded_attempts || []).includes(attemptId);
+    if (wasSuperseded) {
+      row.superseded_attempts = row.superseded_attempts.filter((id: string) => id !== attemptId);
+      row.markModified('superseded_attempts');
+    }
+    const amount = attempt.amount_kobo;
+    const others = allParts(row, (await this.model('PosPaymentAttempt').find({ checkout: row._id, status: { $in: ACTIVE }, _id: { $ne: attempt._id } })
+      .select('status amount_kobo merchant_reference method createdAt').lean()) as any[]);
+    let room = partTotals(row.due_kobo, others).remainingKobo;
+    const now = new Date();
+    if (room < amount) {
+      const review = row.payment_review;
+      const replaceable = parts.filter(p => p.status === 'under_review' && p.channel === 'review' &&
+        !(review?.state === 'deciding' && review.decision?.submission_id === p.review_submission_id)).reverse();
+      const replaced: PaymentPart[] = [];
+      for (const part of replaceable) { if (room >= amount) break; replaced.push(part); room += part.amount_kobo; }
+      if (room < amount) {
+        if (wasSuperseded) { row.superseded_attempts = [...(row.superseded_attempts || []), attemptId]; }
+        return false;
+      }
+      for (const part of replaced) {
+        Object.assign(part, { status: 'cancelled', note: 'Moniepoint paid this instead' });
+        const submission = review?.submissions?.find((s: any) => s.id === part.review_submission_id);
+        if (submission && !submission.decision) Object.assign(submission, { decision: 'approved', decision_reason: 'Moniepoint confirmed the payment',
+          decided_by: null, decided_by_name: 'Moniepoint', decided_at: now });
+      }
+      if (replaced.length) row.markModified('payment_review');
+    }
+    parts.push({ id: partId(), method: (method === 'Card' ? 'Card' : 'Transfer'), channel: 'moniepoint', amount_kobo: amount, status: 'confirmed',
+      reference: attempt.merchant_reference, attempt_id: attemptId, confirmed_at: now, confirmed_by: null, confirmed_by_name: 'Moniepoint' });
+    row.markModified('parts');
+    return true;
+  }
+
+  /**
+   * After a part changes: completes the sale once the confirmed parts add up to the amount due; otherwise
+   * sends it to payment review when nothing is left to collect and a part is with the reviewers.
+   */
+  private async settle(row: any, source: string, attempt?: any) {
+    const { parts, totals } = await this.parts(row);
+    if (totals.paidKobo >= row.due_kobo) return this.complete(row, attempt, source);
+    const underReview = parts.some(p => p.status === 'under_review');
+    if (totals.remainingKobo === 0 && underReview && row.status !== 'payment_review') {
+      row.status = 'payment_review'; row.transfer_grace_until = undefined;
+    }
+    if (row.status === 'payment_review') row.receipt = await this.provisionalReceipt(row, parts);
+    this.refreshReviewState(row, totals.remainingKobo);
+    await row.save();
+  }
+
+  /** The receipt the customer leaves with while a part is with the reviewers. */
+  private provisionalReceipt(row: any, parts: PaymentPart[]) {
+    const counted = parts.filter(p => p.status === 'confirmed' || p.status === 'under_review');
+    const single = counted.length === 1 ? counted[0] : undefined;
+    return this.receiptFor(row, receiptPayments(counted, row.credit_kobo), 'payment_review', {
+      provider: single ? 'manual' : 'split', checkoutReference: single?.reference, feeKobo: 0, paidKobo: row.due_kobo,
+      confirmedAt: null, confirmationSource: 'payment_review', actualMethod: single?.method });
+  }
+
+  /** The review's state from its submissions: waiting while any is undecided, rejected while a rejected part is still to pay. */
+  private refreshReviewState(row: any, remainingKobo: number) {
+    const review = row.payment_review;
+    if (!review || review.state === 'deciding') return;
+    const submissions = review.submissions || [];
+    const before = review.state;
+    if (submissions.some((s: any) => !s.decision)) review.state = 'waiting';
+    else {
+      const last = [...submissions].filter((s: any) => s.decided_at).sort((a: any, b: any) => +new Date(a.decided_at) - +new Date(b.decided_at)).at(-1);
+      review.state = last?.decision === 'rejected' && remainingKobo > 0 ? 'rejected' : last?.decision === 'cancelled' ? 'cancelled' : 'approved';
+    }
+    if (review.state !== before) { review.updated_at = new Date(); row.markModified('payment_review'); }
+  }
+
+  /**
+   * Cash the cashier counted: a confirmed part of `amountKobo`, no more than what's still to pay. Cash may
+   * take over a live Moniepoint request (the customer paid another way). Safe to retry with the same clientPartId.
+   */
   async manual(user: PosJwtPayload, id: string, input: any) {
-    await this.row(user, id);
+    const checkout = await this.row(user, id);
     const received = money(input.amountKobo);
     if (REVIEW_METHODS.includes(input.actualMethod)) throw new BadRequestException(SEND_FOR_REVIEW);
     if (input.confirmed !== true || input.actualMethod !== 'Cash' ||
       !String(input.account || '').trim() || !String(input.reason || '').trim()) throw new BadRequestException('Confirm the amount, actual method/account and reason');
+    const clientPartId = text(input.clientPartId, 150) || undefined;
+    const { staff } = await this.actor(user, checkout);
     await this.atomic(async () => {
       const row = await this.lock(id);
-      if (row.status === 'completed') return;
-      if (!['awaiting', 'review'].includes(row.status) || row.due_kobo <= 0) throw new ConflictException('This checkout cannot be confirmed');
-      let attempt: any;
+      if (clientPartId && storedParts(row).some(p => p.client_part_id === clientPartId)) return;
+      // An old till repeating its one full payment after it completed.
+      if (row.status === 'completed' && !clientPartId) return;
+      if (!collecting(row)) throw new ConflictException('This checkout cannot be confirmed');
       if (input.attemptId) {
         if (!Types.ObjectId.isValid(input.attemptId)) throw new BadRequestException('Invalid payment attempt');
-        attempt = await this.model('PosPaymentAttempt').findOne({ _id: input.attemptId, checkout: row._id });
+        const attempt = await this.model('PosPaymentAttempt').findOne({ _id: input.attemptId, checkout: row._id });
         if (!attempt || attempt.status === 'queued' || attempt.payable_kobo == null) throw new BadRequestException('This attempt is not ready for confirmation; choose another account if money arrived elsewhere');
-        const expectedMethod = attempt.method === 'card' ? 'Card' : 'Transfer';
-        if (input.actualMethod !== expectedMethod) throw new BadRequestException('The received method does not match this attempt; choose another account');
+        // Cash is never a Moniepoint card or transfer.
+        throw new BadRequestException('The received method does not match this attempt; choose another account');
       }
-      if (received !== (attempt?.payable_kobo ?? row.due_kobo)) throw new BadRequestException('Received amount must match the amount due now');
-      row.manual = { actor: user.sub, actualMethod: input.actualMethod, account: String(input.account).trim(), reason: String(input.reason).trim(),
-        externalReference: String(input.externalReference || '').trim(), amountKobo: received, at: new Date(), attemptId: attempt ? String(attempt._id) : null };
-      await this.complete(row, attempt, 'manual', input.actualMethod);
+      const { parts } = await this.parts(row);
+      const fit = fitPart(row.due_kobo, parts, received, true);
+      if (!fit.ok) throw new BadRequestException(fit.reason);
+      const now = new Date(), account = String(input.account).trim(), reason = String(input.reason).trim();
+      const externalReference = String(input.externalReference || '').trim();
+      row.manual = { actor: user.sub, actualMethod: input.actualMethod, account, reason, externalReference, amountKobo: received, at: now, attemptId: null };
+      await this.supersede(row, fit.replace);
+      this.ensureParts(row).push({ id: partId(), client_part_id: clientPartId, method: 'Cash', channel: 'manual', amount_kobo: received,
+        status: 'confirmed', reference: externalReference || undefined, account, reason, confirmed_at: now,
+        confirmed_by: new Types.ObjectId(user.sub), confirmed_by_name: staff.full_name });
+      await this.settle(row, 'manual');
     });
     return this.view(await this.model('PosCheckout').findById(id));
   }
 
-  private async complete(row: any, attempt: any, source: string, method: string = 'Credit') {
+  private async complete(row: any, attempt: any, source: string) {
     if (row.status === 'completed') return;
-    const payments = paymentsFor(row, method, attempt?.merchant_reference || row.manual?.externalReference);
+    const confirmed = (Array.isArray(row.parts) ? row.parts : []).filter((p: PaymentPart) => p.status === 'confirmed') as PaymentPart[];
+    const payments = receiptPayments(confirmed, row.credit_kobo).map(({ partId: _, ...p }) => p);
+    const single = confirmed.length === 1 ? confirmed[0] : undefined;
+    const method: string = single?.method ?? (confirmed.length ? 'Mixed' : 'Credit');
     if (row.kind === 'sale') {
       if (row.reservation_state !== 'held') throw new ConflictException('Stock reservation needs reconciliation');
       await this.pos.releasePayment(row.allocations);
       const actor: PosJwtPayload = { sub: String(row.cashier), role: 'cashier', hubId: String(row.hub), deviceId: row.device_id };
-      const created = await this.pos.createSale(actor, { ...row.sale_payload, createdAt: row.createdAt.toISOString(), clientSaleId: row.client_sale_id, payments }, row.snapshot);
+      // Every part goes on the sale, with who confirmed it and when (the CRM sale shows them).
+      const salePayments = [...confirmed.map(p => ({ method: p.method, amount: p.amount_kobo, reference: p.reference, channel: p.channel,
+        confirmedBy: p.confirmed_by ? String(p.confirmed_by) : undefined, confirmedByName: p.confirmed_by_name, at: p.confirmed_at })),
+      ...(row.credit_kobo > 0 ? [{ method: 'Credit', amount: row.credit_kobo }] : [])];
+      const created = await this.pos.createSale(actor, { ...row.sale_payload, createdAt: row.createdAt.toISOString(), clientSaleId: row.client_sale_id, payments: salePayments }, row.snapshot);
       row.sale_id = created.data._id;
       await this.model('Sale').updateOne({ _id: row.sale_id }, { $set: { payment_mode: row.mode === 'full_payment' ? 'Full Payment' : row.mode === 'partial_credit' ? 'Partial Credit' : 'Full Credit',
         amount_paid: row.due_kobo / 100, status: row.credit_kobo ? 'Pending' : 'Paid', due_date: row.due_date } });
@@ -559,21 +723,32 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (!credit || ['Clear', 'Voided'].includes(credit.status) || kobo(credit.amount_owed) < row.due_kobo) throw new ConflictException('Outstanding credit changed; reconcile this payment');
       const balance = kobo(credit.amount_owed) - row.due_kobo;
       credit.amount_owed = balance / 100; credit.status = creditStatus(balance, credit.due_date); credit.last_payment_date = new Date();
-      credit.payments.push({ date: new Date(), amount: row.due_kobo / 100, method, recorded_by: row.cashier, recorded_by_name: row.cashier_name,
-        note: source === 'manual' || source === 'review' ? row.manual.reason : 'POS payment', reference_id: `pos:${row._id}`, balance_after: balance / 100 });
+      // One credit payment per part, so the CRM's payments by method add up; the balance falls by the total.
+      let after = balance + row.due_kobo;
+      confirmed.forEach((part, index) => {
+        after -= part.amount_kobo;
+        credit.payments.push({ date: new Date(), amount: part.amount_kobo / 100, method: part.method, recorded_by: row.cashier, recorded_by_name: row.cashier_name,
+          note: part.channel === 'moniepoint' ? 'POS payment' : part.reason || row.manual?.reason || 'POS payment',
+          reference_id: index === 0 ? `pos:${row._id}` : `pos:${row._id}:${index + 1}`, balance_after: Math.max(after, balance) / 100 });
+      });
       if (balance === 0) credit.repayment_timelines.push(Math.max(0, Math.floor((Date.now() - new Date(credit.date_issued).getTime()) / 86400000)));
       await credit.save(); row.credit_kobo = balance;
     }
     const now = new Date();
+    const split = confirmed.length > 1;
+    const singleAttempt = single?.channel === 'moniepoint' ? attempt : undefined;
     row.receipt = await this.receiptFor(row, payments, 'completed', {
-      provider: attempt?.provider || (row.mode === 'full_credit' ? 'credit' : 'manual'), checkoutReference: attempt?.merchant_reference || row.manual?.externalReference,
-      feeKobo: attempt?.fee_kobo ?? 0, paidKobo: row.due_kobo + (attempt?.fee_kobo || 0), confirmedAt: now.toISOString(), confirmationSource: source,
-      actualMethod: method, account: row.manual?.account,
+      provider: split ? 'split' : singleAttempt?.provider || (row.mode === 'full_credit' || !confirmed.length ? 'credit' : 'manual'),
+      checkoutReference: split ? undefined : singleAttempt?.merchant_reference || single?.reference || row.manual?.externalReference,
+      feeKobo: singleAttempt?.fee_kobo ?? 0, paidKobo: row.due_kobo + (singleAttempt?.fee_kobo || 0), confirmedAt: now.toISOString(), confirmationSource: source,
+      actualMethod: split ? undefined : method, account: split || single?.channel === 'moniepoint' ? undefined : row.manual?.account,
     });
     // A payment waiting for review is settled, whether a reviewer approved it or Moniepoint paid after all.
     if (row.payment_review && OPEN_REVIEW_STATES.includes(row.payment_review.state)) {
-      const review = row.payment_review, open = review.submissions?.[review.submissions.length - 1];
-      if (source !== 'review' && open && !open.decision) Object.assign(open, { decision: 'approved', decision_reason: 'Moniepoint confirmed the payment', decided_by: null, decided_by_name: 'Moniepoint', decided_at: now });
+      const review = row.payment_review;
+      for (const open of review.submissions || []) {
+        if (source !== 'review' && !open.decision) Object.assign(open, { decision: 'approved', decision_reason: 'Moniepoint confirmed the payment', decided_by: null, decided_by_name: 'Moniepoint', decided_at: now });
+      }
       review.state = 'approved'; review.updated_at = now; delete review.decision; delete review.error;
       row.markModified('payment_review');
     }
@@ -651,8 +826,14 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const reference = text(input.reference, 120), note = text(input.note, 500);
     const photoType = photo ? checkReceiptPhoto(photo) : undefined;
     if (!reference && !photo) throw new BadRequestException('Enter the payment reference or take a photo of the receipt');
-    if (!canSubmitForReview(checkout)) throw new ConflictException('This checkout cannot be sent for review');
-    if (amount !== checkout.due_kobo) throw new BadRequestException('The amount must match the amount due now');
+    const canSubmit = async (row: any) => {
+      if (!collecting(row)) throw new ConflictException('This checkout cannot be sent for review');
+      // Split payments: this part only, no more than what's still to pay (it may take over a live Moniepoint request).
+      const fit = fitPart(row.due_kobo, (await this.parts(row)).parts, amount, true);
+      if (!fit.ok) throw new BadRequestException(fit.reason);
+      return fit.replace;
+    };
+    await canSubmit(checkout);
     const { staff } = await this.actor(user, checkout);
     const submissionId = randomUUID();
     const photoKey = photoType ? receiptPhotoKey(String(checkout._id), submissionId, photoType) : undefined;
@@ -661,23 +842,24 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     await this.atomic(async () => {
       const row = await this.lock(id);
       if (known(row)) return;
-      if (!canSubmitForReview(row)) throw new ConflictException('This checkout cannot be sent for review');
-      if (amount !== row.due_kobo) throw new BadRequestException('The amount must match the amount due now');
+      const replace = await canSubmit(row);
       const now = new Date();
+      const parts = this.ensureParts(row);
       const review = row.payment_review || { submissions: [], opened_at: now };
-      const resubmission = review.submissions.length > 0;
+      // Sent again after a rejection (a second part of a split sale is not a resubmission).
+      const resubmission = review.state === 'rejected';
+      const part: PaymentPart = { id: partId(), client_part_id: clientId, method: method as PartMethod, channel: 'review', amount_kobo: amount,
+        status: 'under_review', reference: reference || undefined, review_submission_id: submissionId };
+      parts.push(part);
       review.submissions.push({ id: submissionId, client_submission_id: clientId, method, amount_kobo: amount,
         reference: reference || undefined, note: note || undefined, photo_key: photoKey, photo_type: photoType,
-        submitted_by: new Types.ObjectId(user.sub), submitted_by_name: staff.full_name, submitted_at: now });
+        submitted_by: new Types.ObjectId(user.sub), submitted_by_name: staff.full_name, submitted_at: now, part_id: part.id });
       review.state = 'waiting'; review.updated_at = now; delete review.decision; delete review.error;
       row.payment_review = review; row.markModified('payment_review');
-      row.status = 'payment_review'; row.transfer_grace_until = undefined;
-      row.receipt = await this.receiptFor(row, paymentsFor(row, method, reference || undefined), 'payment_review', {
-        provider: 'manual', checkoutReference: reference || undefined, feeKobo: 0, paidKobo: row.due_kobo,
-        confirmedAt: null, confirmationSource: 'payment_review', actualMethod: method });
-      await row.save();
-      // Nothing new should reach the terminal once the cashier says the customer paid another way.
-      await this.closeUnsentAttempts(row._id);
+      row.transfer_grace_until = undefined;
+      // Nothing new should reach the terminal for money the cashier says the customer paid another way.
+      await this.supersede(row, replace);
+      await this.settle(row, 'payment_review');
       await this.db.db!.collection('crm_event_outbox').insertOne({
         eventId: randomUUID(), type: 'pos.payment_review.submitted.v1', status: 'pending', generation: 0, attempts: 0,
         occurredAt: now, nextDispatchAt: now, dedupeKey: `pos-payment-review:${row._id}:${submissionId}`,
@@ -689,19 +871,44 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     return this.view(await this.model('PosCheckout').findById(id));
   }
 
+  private liveAttempts(row: any) {
+    return this.model('PosPaymentAttempt').find({ checkout: row._id, status: { $in: ACTIVE } })
+      .select('status amount_kobo merchant_reference method createdAt').lean() as Promise<any[]>;
+  }
+
+  /**
+   * A reviewer cancelled a sale after part of it was paid. Refunds are done in the CRM, so the money already
+   * taken (cash, Moniepoint or reviewed) is listed there as "cash to give back", one record per checkout.
+   */
+  private async giveBack(row: any, parts: PaymentPart[], decision: any) {
+    const taken = parts.filter(p => p.status === 'confirmed');
+    if (!taken.length) return;
+    const now = new Date();
+    await this.db.db!.collection(CASH_TO_GIVE_BACK).updateOne({ checkout: row._id }, { $setOnInsert: {
+      checkout: row._id, hub: row.hub, client_sale_id: row.client_sale_id, kind: row.kind,
+      customer: row.customer, customer_name: row.customer_name, cashier: row.cashier, cashier_name: row.cashier_name,
+      total_kobo: row.total_kobo, amount_kobo: taken.reduce((sum, p) => sum + p.amount_kobo, 0),
+      parts: taken.map(p => ({ method: p.method, channel: p.channel, amount_kobo: p.amount_kobo, reference: p.reference ?? null,
+        confirmed_at: p.confirmed_at ?? null, confirmed_by_name: p.confirmed_by_name ?? null })),
+      cancelled_by: decision.by ?? null, cancelled_by_name: decision.by_name ?? null, reason: decision.reason ?? null,
+      status: 'open', created_at: now, updated_at: now,
+    } }, { upsert: true, session: this.session() });
+  }
+
   private session() {
     return (this.db.base as any).transactionAsyncLocalStorage?.getStore()?.session;
   }
 
   /** Applies decisions reviewers made in the CRM (state 'deciding'); see docs/payment-review.md. */
   private async applyReviewDecisions() {
-    const due = await this.model('PosCheckout').find({ status: 'payment_review', 'payment_review.state': 'deciding' }).select('_id').limit(10).lean();
+    // A part can be decided while the cashier is still collecting the rest of a split sale.
+    const due = await this.model('PosCheckout').find({ status: { $in: COLLECTING }, 'payment_review.state': 'deciding' }).select('_id').limit(10).lean();
     for (const candidate of due) {
       try {
         await this.atomic(async () => {
           const row = await this.lock(candidate._id);
           const review = row.payment_review, decision = review?.decision;
-          if (row.status !== 'payment_review' || review?.state !== 'deciding' || !decision) return;
+          if (!COLLECTING.includes(row.status) || review?.state !== 'deciding' || !decision) return;
           const now = new Date();
           const submission = (review.submissions || []).find((s: any) => s.id === decision.submission_id);
           const action = decision.action as keyof typeof DECIDED;
@@ -714,15 +921,29 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
             decided_by: decision.by, decided_by_name: decision.by_name, decided_at: now });
           row.markModified('payment_review');
           const till = { kind: 'till' as const, hubId: String(row.hub), tillId: row.device_id };
+          const parts = this.ensureParts(row);
+          const part = parts.find(p => p.review_submission_id === submission.id);
           if (action === 'approve') {
+            const reason = `Payment review approved by ${decision.by_name}`;
             row.manual = { actor: decision.by, actualMethod: submission.method, account: 'Payment review',
-              reason: `Payment review approved by ${decision.by_name}`, externalReference: submission.reference || '',
+              reason, externalReference: submission.reference || '',
               amountKobo: submission.amount_kobo, at: now, reviewSubmissionId: submission.id };
-            await this.complete(row, undefined, 'review', submission.method);
+            if (part) Object.assign(part, { status: 'confirmed', account: 'Payment review', reason, confirmed_at: now, confirmed_by: decision.by, confirmed_by_name: decision.by_name });
+            delete review.decision; delete review.error; review.state = 'waiting';
+            // Completes the sale once this was the last part; otherwise the rest is still being collected or reviewed.
+            await this.settle(row, 'review');
             return;
           }
-          review.state = DECIDED[action]; review.updated_at = now; delete review.decision; delete review.error;
-          if (action === 'cancel') {
+          delete review.decision; delete review.error; review.updated_at = now;
+          if (action === 'reject') {
+            // Only this part reopens; the money already taken stays.
+            if (part) Object.assign(part, { status: 'rejected', note: decision.reason || undefined });
+            review.state = 'waiting';
+            this.refreshReviewState(row, partTotals(row.due_kobo, allParts(row, await this.liveAttempts(row))).remainingKobo);
+          } else {
+            review.state = 'cancelled';
+            for (const other of parts) if (other.status === 'under_review') Object.assign(other, { status: 'cancelled', note: 'Sale cancelled by a reviewer' });
+            await this.giveBack(row, parts, decision);
             await this.closeUnsentAttempts(row._id);
             if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
             row.status = 'cancelled';
@@ -753,6 +974,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (row.status === 'cancelled') return;
       if (row.status === 'completed') throw new ConflictException('Completed checkout cannot be cancelled');
       if (row.status === 'payment_review') throw new ConflictException('This payment is with the reviewers. Only a reviewer can cancel the sale.');
+      // Split payments: once a part is taken or with the reviewers, the money has to be dealt with first.
+      const taken = storedParts(row);
+      if (taken.some(p => p.status === 'under_review')) throw new ConflictException('Part of this payment is with the reviewers. Only a reviewer can cancel the sale.');
+      if (taken.some(p => p.status === 'confirmed')) throw new ConflictException('Part of this payment is already taken. Collect the rest, or ask a reviewer to cancel the sale.');
       if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: ['pending', 'unknown', 'review', 'paid'] } })) throw new ConflictException('A payment may still arrive. Check the provider before cancelling.');
       await this.closeUnsentAttempts(row._id);
       if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
@@ -866,6 +1091,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       await this.atomic(async () => {
         const row = await this.lock(candidate._id);
         if (row.status !== 'awaiting' || !row.transfer_grace_until || +row.transfer_grace_until > Date.now()) return;
+        // A split sale with a part already taken is never turned into credit.
+        if (storedParts(row).some(p => ['confirmed', 'under_review'].includes(p.status))) {
+          row.transfer_grace_until = undefined; await row.save(); return;
+        }
         if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: [...ACTIVE, 'paid'] } })) {
           row.transfer_grace_until = new Date(Date.now() + 15_000);
           await row.save();

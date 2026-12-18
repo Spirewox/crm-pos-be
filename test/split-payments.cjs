@@ -1,0 +1,306 @@
+// Build first (`pnpm build`), then: node --test test/split-payments.cjs
+// Real Nest routes, MongoDB transactions and a local Moniepoint simulation. Split payments
+// (specs/pos-split-payments.md): one checkout paid in parts, in any order, by cash, Moniepoint
+// and transfer/card sent to payment review, until the parts add up to the amount due.
+require('reflect-metadata');
+const { describe, it, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
+const { Types } = require('mongoose');
+
+describe('split payments', () => {
+  let replica, app, db, service, base, provider, token;
+  const hub = new Types.ObjectId(), cashier = new Types.ObjectId(), manager = new Types.ObjectId(), customer = new Types.ObjectId(), product = new Types.ObjectId();
+  const reviewer = new Types.ObjectId();
+  const requests = new Map();
+  const actor = { sub: String(cashier), role: 'cashier', hubId: String(hub), deviceId: 'till-1' };
+  // 2 × ₦100 = ₦200 (20 000 kobo).
+  const draft = (id, overrides = {}) => ({ clientSaleId: id, customerId: String(customer), paymentMode: 'full_payment',
+    lines: [{ productId: String(product), qty: 2, saleUnit: 'Units', discount: 0 }], ...overrides });
+
+  async function api(path, body) {
+    const response = await fetch(base + '/pos' + path, { method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, data: await response.json() };
+  }
+  const get = async id => (await api('/checkouts/' + id)).data;
+  async function create(id, overrides) { const r = await api('/checkouts', draft(id, overrides)); assert.equal(r.status, 201, JSON.stringify(r.data)); return r.data; }
+  const cash = (row, amountKobo, clientPartId = 'cash-' + amountKobo) => api(`/checkouts/${row.id}/confirm-received`, {
+    amountKobo, clientPartId, actualMethod: 'Cash', account: 'Cash drawer', reason: 'Split payment', confirmed: true });
+  const moniepoint = (row, extra = {}) => api(`/checkouts/${row.id}/payment-attempts`, { clientAttemptId: 'mp-' + Math.random(), provider: 'moniepoint', method: 'any', ...extra });
+  async function review(row, amountKobo, fields = {}) {
+    const form = new FormData();
+    const values = { clientSubmissionId: 'review-' + amountKobo + '-' + (fields.n || 1), method: 'Transfer', amountKobo: String(amountKobo), reference: 'bank-ref', ...fields };
+    delete values.n;
+    for (const [key, value] of Object.entries(values)) form.append(key, String(value));
+    const response = await fetch(base + '/pos/checkouts/' + row.id + '/payment-review', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form });
+    return { status: response.status, data: await response.json() };
+  }
+  // The CRM's guarded decision (any open submission, while the checkout is still open), then one worker tick.
+  async function decide(id, action, reason = 'Checked the bank', submissionId) {
+    const row = await db.model('PosCheckout').findById(id).lean();
+    const submission = submissionId ? row.payment_review.submissions.find(s => s.id === submissionId) : row.payment_review.submissions.find(s => !s.decision);
+    const result = await db.collection('pos_checkouts').updateOne({ _id: row._id, status: { $in: ['awaiting', 'review', 'payment_review'] }, 'payment_review.state': 'waiting',
+      'payment_review.submissions': { $elemMatch: { id: submission.id, decision: { $exists: false } } } },
+    { $set: { 'payment_review.state': 'deciding', 'payment_review.decision': { action, submission_id: submission.id, reason, by: reviewer, by_name: 'Reviewer', at: new Date() } } });
+    await service.tick();
+    return result.modifiedCount;
+  }
+  async function pay(attemptRow) {
+    const reference = attemptRow.reference;
+    const received = requests.get(reference);
+    if (received) received.paid = true;
+    const body = { eventId: `body-${reference}`, eventType: 'V1_POS_TRANSFER_TRANSACTION',
+      data: { businessId: 100, businessOwnerId: 101, terminalSerial: 'SERIAL-1', amount: attemptRow.payableKobo,
+        merchantReference: reference, transactionReference: `txn-${reference}`, transactionType: 'POS_TRANSFER',
+        transactionStatus: 'COMPLETED', responseCode: '20000' } };
+    const raw = JSON.stringify(body), eventId = `event-${body.data.transactionReference}`, timestamp = String(Date.now());
+    const signature = crypto.createHmac('sha256', 'test-webhook-secret').update(`${eventId}__${timestamp}__${raw}`).digest('base64');
+    const response = await fetch(base + '/pos/webhooks/moniepoint/lagos', { method: 'POST', body: raw,
+      headers: { 'Content-Type': 'application/json', 'moniepoint-webhook-id': eventId, 'moniepoint-webhook-timestamp': timestamp, 'moniepoint-webhook-signature': signature } });
+    assert.equal(response.status, 201);
+    await service.tick();
+  }
+  const stock = async () => { const item = await db.model('Product').findById(product).lean(); return { current: item.current_stock, reserved: item.reserved_stock || 0 }; };
+  const sale = id => db.model('Sale').findOne({ client_sale_id: id }).lean();
+
+  before(async () => {
+    process.env.POS_PAYMENT_WORKER_ENABLED = 'false'; process.env.POS_PAYMENT_RESERVATIONS_ENABLED = 'true';
+    process.env.POS_PAYMENT_RECONCILIATION_MODE = 'legacy';
+    process.env.MONIEPOINT_ENABLED = 'true'; process.env.MONIEPOINT_TEST_API_KEY = 'test-key'; process.env.MONIEPOINT_TEST_SECRET = 'test-webhook-secret';
+    process.env.MONIEPOINT_ACCOUNTS_JSON = JSON.stringify({ lagos: { businessId: '100', businessOwnerId: '101', apiKeyEnv: 'MONIEPOINT_TEST_API_KEY', webhookSecretEnv: 'MONIEPOINT_TEST_SECRET' } });
+    process.env.MONIEPOINT_TERMINALS_JSON = JSON.stringify({ 'till-1': { hubId: String(hub), accountKey: 'lagos', terminalSerial: 'SERIAL-1' } });
+    process.env.MONIEPOINT_HTTP_TIMEOUT_MS = '1000'; process.env.POS_LIVE_ENABLED = 'true';
+    provider = http.createServer(async (req, res) => {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      const path = new URL(req.url, 'http://localhost').pathname;
+      const json = (body, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+      if (path === '/v1/transactions' && req.method === 'POST') { const body = JSON.parse(raw); requests.set(body.merchantReference, { ...body, paid: false }); return json({}, 202); }
+      if (path.startsWith('/v1/transactions/merchants/')) {
+        const ref = decodeURIComponent(path.split('/').pop()), row = requests.get(ref);
+        if (!row) return json({}, 404);
+        return json({ merchantReference: ref, businessOwnerId: 101, terminalSerial: row.terminalSerial, processingStatus: row.paid ? 'PROCESSED' : 'PENDING',
+          responseCode: row.paid ? '20000' : null, actualAmount: row.paid ? row.amount : null, transactionReference: `txn-${ref}`, actualPaymentMethod: 'POS_TRANSFER' });
+      }
+      return json({ message: 'Simulation endpoint not defined' }, 501);
+    });
+    await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
+    process.env.MONIEPOINT_API_BASE_URL = `http://127.0.0.1:${provider.address().port}`;
+    replica = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
+    process.env.NODE_ENV = 'dev'; process.env.MONGO_STRING_TEST = replica.getUri('split-payments'); process.env.JWT_SECRET = 'local-test-only';
+    const { NestFactory } = require('@nestjs/core'), { getConnectionToken } = require('@nestjs/mongoose'), { JwtService } = require('@nestjs/jwt');
+    const { AppModule } = require('../dist/app.module'), { CheckoutService } = require('../dist/pos/checkout.service');
+    app = await NestFactory.create(AppModule, { rawBody: true, logger: false }); await app.listen(0, '127.0.0.1');
+    base = await app.getUrl(); db = app.get(getConnectionToken()); service = app.get(CheckoutService);
+    await Promise.all(Object.values(db.models).map(model => model.init()));
+    token = app.get(JwtService).sign(actor);
+  });
+  after(async () => { delete process.env.POS_LIVE_ENABLED; await app?.close(); await replica?.stop(); if (provider) await new Promise(resolve => provider.close(resolve)); });
+  beforeEach(async () => {
+    for (const model of Object.values(db.models)) await model.collection.deleteMany({});
+    await db.db.collection('pos_cash_to_give_back').deleteMany({}); await db.db.collection('pos_live_notices').deleteMany({});
+    requests.clear();
+    const cashierRole = await db.model('Role').create({ name: 'cashier' }), managerRole = await db.model('Role').create({ name: 'hub_manager' });
+    await db.model('Hub').create({ _id: hub, hub_name: 'Lagos', hub_manager: manager, is_active: true });
+    await db.model('User').create([{ _id: cashier, full_name: 'Cashier', email: 'cashier@example.test', hub, role: cashierRole._id }, { _id: manager, full_name: 'Manager', hub, role: managerRole._id }]);
+    await db.model('PosDevice').create({ device_id: 'till-1', hub });
+    await db.model('Customer').create({ _id: customer, customer_name: 'Buyer', customer_type: 'b2c', customer_location: hub, assigned_agent: cashier, added_by: cashier });
+    await db.model('Product').create({ _id: product, name: 'Rice', sku: 'RICE', unit_of_measure: 'Units', current_stock: 10, base_selling_price: 100, hub });
+    await db.transaction(async () => { await db.model('StockLog').create({ item: product, type: 'PURCHASE', quantity: 10, unit_price: 100, unit_cost: 50, batch_number: '001', date: new Date() }); });
+    await db.collection('pos_payment_rollout').updateOne({ _id: 'reservations-v1' }, { $set: { ready: true } }, { upsert: true });
+  });
+
+  it('takes cash then Moniepoint for the rest, and records a Mixed sale with both parts', async () => {
+    const row = await create('cash-moniepoint');
+    assert.equal(row.remainingKobo, 20000);
+    const first = await cash(row, 5000, 'part-1');
+    assert.equal(first.status, 201, JSON.stringify(first.data));
+    assert.equal(first.data.status, 'awaiting');
+    assert.equal(first.data.paidKobo, 5000);
+    assert.equal(first.data.remainingKobo, 15000);
+    // The same part sent again changes nothing.
+    assert.equal((await cash(row, 5000, 'part-1')).data.parts.length, 1);
+    const pushed = await moniepoint(row);
+    assert.equal(pushed.status, 201, JSON.stringify(pushed.data));
+    const attemptRow = pushed.data.attempts[0];
+    assert.equal(attemptRow.amountKobo, 15000);
+    assert.equal(pushed.data.heldKobo, 15000);
+    assert.equal(pushed.data.remainingKobo, 0);
+    assert.equal(requests.get(attemptRow.reference).amount, 15000);
+    await pay(attemptRow);
+    const done = await get(row.id);
+    assert.equal(done.status, 'completed');
+    assert.deepEqual(done.receipt.payments.map(p => [p.method, p.amount]), [['Cash', 5000], ['Transfer', 15000]]);
+    assert.equal(done.receipt.receiptPayment.provider, 'split');
+    const record = await sale('cash-moniepoint');
+    assert.equal(record.payment_type, 'Mixed');
+    assert.deepEqual(record.payments.map(p => [p.method, p.amount, p.channel]), [['Cash', 50, 'manual'], ['Transfer', 150, 'moniepoint']]);
+    assert.equal(String(record.payments[0].confirmed_by), String(cashier));
+    assert.equal(record.amount_paid, 200);
+    assert.deepEqual(await stock(), { current: 8, reserved: 0 });
+  });
+
+  it('pushes Moniepoint for a typed amount first, holds it, and refuses a part bigger than what is left', async () => {
+    const row = await create('moniepoint-first');
+    assert.equal((await moniepoint(row, { amountKobo: 25000 })).status, 400);
+    const pushed = await moniepoint(row, { amountKobo: 12000 });
+    assert.equal(pushed.data.attempts[0].amountKobo, 12000);
+    assert.equal(pushed.data.remainingKobo, 8000);
+    assert.equal((await review(row, 9000)).status, 201, 'a review part may take over the live Moniepoint request');
+    const fresh = await create('moniepoint-first-2');
+    const live = await moniepoint(fresh, { amountKobo: 12000 });
+    assert.equal((await cash(fresh, 8000)).data.status, 'awaiting');
+    assert.equal((await cash(fresh, 8001, 'too-much')).status, 201, 'cash can still replace a live Moniepoint request');
+    const after = await get(fresh.id);
+    assert.equal(after.paidKobo, 16001);
+    assert.equal(after.heldKobo, 0, 'the replaced request no longer holds money');
+    assert.equal((await cash(fresh, 4000, 'over')).status, 400);
+    assert.equal(live.status, 201);
+  });
+
+  it('completes cash + transfer once the reviewer approves the transfer part', async () => {
+    const row = await create('cash-review');
+    await cash(row, 6000);
+    const sent = await review(row, 14000, { method: 'Card', reference: 'POS-1' });
+    assert.equal(sent.status, 201, JSON.stringify(sent.data));
+    assert.equal(sent.data.status, 'payment_review');
+    assert.equal(sent.data.canSubmitForReview, false);
+    assert.equal(sent.data.receipt.status, 'payment_review');
+    assert.deepEqual(sent.data.receipt.payments.map(p => [p.method, p.amount, p.status ?? null]), [['Cash', 6000, null], ['Card', 14000, 'under_review']]);
+    assert.equal(sent.data.paymentReview.submissions[0].amountKobo, 14000);
+    assert.equal((await api(`/checkouts/${row.id}/cancel`, {})).status, 409);
+    assert.deepEqual(await stock(), { current: 10, reserved: 2 });
+    assert.equal(await decide(row.id, 'approve'), 1);
+    const done = await get(row.id);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.paymentReview.state, 'approved');
+    const record = await sale('cash-review');
+    assert.equal(record.payment_type, 'Mixed');
+    assert.deepEqual(record.payments.map(p => [p.method, p.amount, p.reference ?? null]), [['Cash', 60, null], ['POS', 140, 'POS-1']]);
+    assert.equal(record.payments[1].confirmed_by_name, 'Reviewer');
+    assert.deepEqual(await stock(), { current: 8, reserved: 0 });
+  });
+
+  it('reopens only the rejected part and keeps the cash already taken', async () => {
+    const row = await create('reject-part');
+    await cash(row, 6000);
+    const sent = await review(row, 14000);
+    assert.equal(sent.status, 201, JSON.stringify(sent.data));
+    assert.equal(await decide(row.id, 'reject', 'No transfer found'), 1);
+    const rejected = await get(row.id);
+    assert.equal(rejected.status, 'payment_review');
+    assert.equal(rejected.paymentReview.state, 'rejected');
+    assert.equal(rejected.paidKobo, 6000);
+    assert.equal(rejected.remainingKobo, 14000);
+    assert.deepEqual(rejected.parts.map(p => [p.method, p.status]), [['Cash', 'confirmed'], ['Transfer', 'rejected']]);
+    assert.equal(rejected.canConfirmReceived, true);
+    assert.equal((await db.db.collection('pos_live_notices').findOne({ kind: 'payment-review-rejected' }))?.message, 'No transfer found');
+    // The customer pays the rest in cash: one method, so the sale is Cash, not Mixed.
+    assert.equal((await cash(row, 14000)).data.status, 'completed');
+    const record = await sale('reject-part');
+    assert.equal(record.payment_type, 'Cash');
+    assert.deepEqual(record.payments.map(p => p.amount), [60, 140]);
+  });
+
+  it('lists the cash taken as cash to give back when a reviewer cancels the split sale', async () => {
+    const row = await create('cancel-split');
+    await cash(row, 6000);
+    await review(row, 14000);
+    assert.equal(await decide(row.id, 'cancel', 'Customer brought the goods back'), 1);
+    const cancelled = await get(row.id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(await db.model('Sale').countDocuments(), 0);
+    assert.deepEqual(await stock(), { current: 10, reserved: 0 });
+    const [record] = await db.db.collection('pos_cash_to_give_back').find().toArray();
+    assert.equal(record.amount_kobo, 6000);
+    assert.equal(record.client_sale_id, 'cancel-split');
+    assert.equal(record.customer_name, 'Buyer');
+    assert.equal(record.cashier_name, 'Cashier');
+    assert.equal(record.reason, 'Customer brought the goods back');
+    assert.equal(record.status, 'open');
+    assert.deepEqual(record.parts.map(p => [p.method, p.amount_kobo]), [['Cash', 6000]]);
+    // A review-only sale cancelled by a reviewer has nothing to give back.
+    const plain = await create('cancel-plain');
+    await review(plain, 20000);
+    await decide(plain.id, 'cancel', 'Never paid');
+    assert.equal(await db.db.collection('pos_cash_to_give_back').countDocuments(), 1);
+  });
+
+  it('lets a reviewer approve a part while the cashier is still collecting, and stops the cashier cancelling', async () => {
+    const row = await create('review-first');
+    const sent = await review(row, 5000);
+    assert.equal(sent.data.status, 'awaiting');
+    assert.equal(sent.data.remainingKobo, 15000);
+    assert.deepEqual((await api('/checkouts?paymentReview=open')).data.data.map(c => c.id), [row.id]);
+    assert.equal((await api(`/checkouts/${row.id}/cancel`, {})).status, 409);
+    assert.equal(await decide(row.id, 'approve'), 1);
+    const approved = await get(row.id);
+    assert.equal(approved.status, 'awaiting');
+    assert.equal(approved.paidKobo, 5000);
+    assert.equal((await api(`/checkouts/${row.id}/cancel`, {})).status, 409);
+    assert.equal((await cash(row, 15000)).data.status, 'completed');
+    assert.equal((await sale('review-first')).payment_type, 'Mixed');
+  });
+
+  it('sends two review parts at once and decides each on its own', async () => {
+    const row = await create('two-reviews');
+    await review(row, 8000, { method: 'Transfer', n: 1 });
+    const both = await review(row, 12000, { method: 'Card', n: 2 });
+    assert.equal(both.data.status, 'payment_review');
+    const [first, second] = both.data.paymentReview.submissions;
+    assert.equal(await decide(row.id, 'approve', undefined, first.id), 1);
+    let now = await get(row.id);
+    assert.equal(now.status, 'payment_review');
+    assert.equal(now.paymentReview.state, 'waiting');
+    assert.equal(await decide(row.id, 'approve', undefined, second.id), 1);
+    now = await get(row.id);
+    assert.equal(now.status, 'completed');
+    assert.equal((await sale('two-reviews')).payment_type, 'Mixed');
+  });
+
+  it('records a one-method sale exactly as before', async () => {
+    const row = await create('single');
+    const done = await api(`/checkouts/${row.id}/confirm-received`, { amountKobo: 20000, actualMethod: 'Cash', account: 'Drawer', reason: 'Cash', confirmed: true });
+    assert.equal(done.data.status, 'completed');
+    assert.equal(done.data.receipt.receiptPayment.provider, 'manual');
+    assert.equal(done.data.receipt.receiptPayment.account, 'Drawer');
+    assert.deepEqual(done.data.receipt.payments, [{ method: 'Cash', amount: 20000 }]);
+    const record = await sale('single');
+    assert.equal(record.payment_type, 'Cash');
+    assert.equal(record.payments.length, 1);
+  });
+
+  it('splits the upfront part of a partial-credit sale', async () => {
+    const row = await create('partial-split', { paymentMode: 'partial_credit', upfrontKobo: 8000, dueDate: '2099-01-01' });
+    assert.equal(row.remainingKobo, 8000);
+    assert.equal((await cash(row, 9000)).status, 400);
+    await cash(row, 3000);
+    await review(row, 5000);
+    await decide(row.id, 'approve');
+    const record = await sale('partial-split');
+    assert.equal(record.payment_type, 'Mixed');
+    assert.equal(record.payment_mode, 'Partial Credit');
+    assert.equal(record.amount_paid, 80);
+    assert.deepEqual(record.payments.map(p => [p.method, p.amount]), [['Cash', 30], ['Transfer', 50]]);
+    assert.equal((await db.model('CreditRecord').findById(record.credit_record)).amount_owed, 120);
+    const done = await get(row.id);
+    assert.deepEqual(done.receipt.payments.map(p => [p.method, p.amount]), [['Cash', 3000], ['Transfer', 5000], ['Credit', 12000]]);
+  });
+
+  it('splits a credit repayment and lowers the credit by the total', async () => {
+    await create('owing', { paymentMode: 'full_credit', dueDate: '2099-01-01' });
+    const credit = await db.model('CreditRecord').findOne();
+    const collection = await api('/credit-collections', { clientSaleId: 'repay-split', customerId: String(customer), creditId: String(credit._id), amountKobo: 10000 });
+    assert.equal(collection.status, 201);
+    await cash(collection.data, 4000);
+    await review(collection.data, 6000);
+    await decide(collection.data.id, 'approve');
+    const current = await db.model('CreditRecord').findById(credit._id);
+    assert.equal(current.amount_owed, 100);
+    assert.deepEqual(current.payments.map(p => [p.method, p.amount, p.balance_after]), [['Cash', 40, 160], ['Transfer', 60, 100]]);
+    assert.equal((await get(collection.data.id)).status, 'completed');
+    assert.equal(await db.model('Sale').countDocuments(), 1);
+  });
+});

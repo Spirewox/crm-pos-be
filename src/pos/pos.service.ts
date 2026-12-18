@@ -1,5 +1,6 @@
 import { allocateFifo } from './fifo';
 import { fenceProduct } from './inventory-guard';
+import { saleMethod, salePaymentType } from './payment-parts';
 import {
   BadRequestException,
   ConflictException,
@@ -1392,6 +1393,8 @@ export class PosService implements OnModuleDestroy {
     }
 
     const firstPay = (payload.payments || [])[0];
+    // Split payments: every part counts. A checkout passes its parts with who confirmed them and when.
+    const paidParts = (payload.payments || []).filter((p: any) => p?.method !== 'Credit' && Number(p?.amount) > 0);
     const agentName = payload.cashierName || payload.agent_name || 'Cashier';
     const amount = Math.round(priced.total) / 100;
     const profitAmount = Math.round(profit * 100) / 100;
@@ -1415,7 +1418,11 @@ export class PosService implements OnModuleDestroy {
       notes: payload.note || payload.notes,
       channel: 'POS',
       delivery_status: 'N/A',
-      payment_type: this.paymentType(firstPay?.method),
+      payment_type: paidParts.length > 1 ? salePaymentType(paidParts) : this.paymentType(firstPay?.method),
+      payments: paidParts.length ? paidParts.map((p: any) => ({ method: saleMethod(p.method), amount: koboToNaira(Number(p.amount)),
+        reference: p.reference || undefined, channel: p.channel || undefined,
+        confirmed_by: p.confirmedBy && Types.ObjectId.isValid(String(p.confirmedBy)) ? new Types.ObjectId(String(p.confirmedBy)) : undefined,
+        confirmed_by_name: p.confirmedByName || undefined, at: p.at ? new Date(p.at) : undefined })) : undefined,
       payment_mode: this.paymentMode(firstPay?.method),
       amount_paid: this.paymentMode(firstPay?.method) === 'Full Credit' ? 0 : amount,
       device_id: user.deviceId,
