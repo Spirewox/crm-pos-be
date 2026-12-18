@@ -12,6 +12,11 @@ import {
   type NoticeAudience,
 } from '../events/live-notices';
 import { eventLog } from '../events/event-jobs';
+import {
+  catalogHubFromChange,
+  createCatalogSignal,
+  type ProductChange,
+} from './catalog-signal';
 
 const activities = new Set([
   'idle',
@@ -364,6 +369,47 @@ export async function attachPosLive(
       }
     }
   }
+  // Tills reload their catalogue when told it changed (catalog-signal.ts), instead of polling.
+  const catalogSignal = createCatalogSignal((hubId) => {
+    for (const [socket, viewer] of sockets)
+      if (viewer.kind === 'till' && viewer.hubId === hubId)
+        send(socket, { type: 'catalog-changed' });
+  });
+  let productWatch: ReturnType<typeof mongo.watch> | undefined;
+  let closed = false;
+  const watchProducts = () => {
+    if (productWatch || closed) return;
+    try {
+      productWatch = mongo.collection('products').watch(
+        [
+          {
+            $project: {
+              operationType: 1,
+              'fullDocument.hub': 1,
+              updateDescription: 1,
+            },
+          },
+        ],
+        { fullDocument: 'updateLookup' },
+      );
+    } catch {
+      eventLog('warn', 'pos_live_catalog_watch_unavailable', {});
+      return;
+    }
+    productWatch.on('change', (change: ProductChange) => {
+      const hubId = catalogHubFromChange(change);
+      if (hubId) catalogSignal.changed(hubId);
+    });
+    productWatch.on('error', () => {
+      eventLog('warn', 'pos_live_catalog_watch_unavailable', {});
+      void productWatch?.close().catch(() => undefined);
+      productWatch = undefined;
+      // Tills still reload on reconnect and on their refresh icon meanwhile.
+      if (!closed) setTimeout(watchProducts, 30_000).unref();
+    });
+  };
+  watchProducts();
+
   subscriber.on('message', (_channel, raw) => {
     void fanout(raw).catch(logError);
   });
@@ -435,6 +481,10 @@ export async function attachPosLive(
     );
   });
   server.on('close', () => {
+    closed = true;
+    catalogSignal.stop();
+    void productWatch?.close().catch(() => undefined);
+    productWatch = undefined;
     publish.disconnect();
     subscriber.disconnect();
     for (const socket of wss.clients) socket.terminate();
