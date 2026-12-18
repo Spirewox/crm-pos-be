@@ -269,6 +269,64 @@ describe('offline transfer and card payments', () => {
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
 
+  // Paid in part online (₦50 cash confirmed), then the network went and the till sold it offline under the same clientSaleId.
+  async function partPaidOnline(id) {
+    const online = await api('/checkouts', { clientSaleId: id, customerId: String(customer), paymentMode: 'full_payment',
+      lines: [{ productId: String(product), qty: 2, saleUnit: 'Units', discount: 0 }] }, pinToken);
+    assert.equal(online.status, 201, JSON.stringify(online.data));
+    const paid = await api(`/checkouts/${online.data.id}/confirm-received`, { amountKobo: 5_000, clientPartId: 'online-cash', actualMethod: 'Cash',
+      account: 'Cash drawer', reason: 'Split payment', confirmed: true }, pinToken);
+    assert.equal(paid.status, 201, JSON.stringify(paid.data));
+    return online.data.id;
+  }
+  const counted = row => row.parts.filter(p => p.status === 'confirmed' || p.status === 'under_review').reduce((sum, p) => sum + p.amount_kobo, 0);
+
+  it('an online checkout with cash confirmed, then an offline transfer: only the rest is counted, never the money twice', async () => {
+    const id = await partPaidOnline('part-paid-1');
+    // The till took ₦150 by transfer offline, and (as it thinks) ₦50 cash: the cash is already confirmed online.
+    const res = await api('/offline-sales', sale([{ method: 'Cash', amount: 5_000 }, transfer(15_000)], { id: 'part-paid-1', customerId: String(customer), customerName: 'Buyer' }));
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.data.checkoutId, id);
+    const row = await checkout(id);
+    assert.equal(row.status, 'payment_review');
+    assert.deepEqual(row.parts.filter(p => p.status !== 'cancelled').map(p => [p.method, p.amount_kobo, p.status]), [['Cash', 5_000, 'confirmed'], ['Transfer', 15_000, 'under_review']]);
+    assert.equal(counted(row), 20_000);
+    assert.equal(await db.model('Sale').countDocuments(), 1);
+    await decide(id, 'approve');
+    const done = await checkout(id);
+    assert.equal(done.status, 'completed'); assert.equal(counted(done), 20_000);
+    const record = await saleRow('part-paid-1');
+    assert.equal(record.status, 'Paid'); assert.equal(record.amount_paid, 200);
+    assert.equal(record.payments.reduce((sum, p) => sum + p.amount, 0), 200);
+  });
+
+  it('an online checkout with cash confirmed, then offline cash for the whole sale: the offline cash covers only the rest', async () => {
+    const id = await partPaidOnline('part-paid-2');
+    const res = await api('/offline-sales', sale([{ method: 'Cash', amount: 20_000 }], { id: 'part-paid-2', customerId: String(customer), customerName: 'Buyer', status: 'completed' }));
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.data.completedCheckout, true);
+    const row = await checkout(id);
+    assert.equal(row.status, 'completed');
+    assert.deepEqual(row.parts.filter(p => p.status === 'confirmed').map(p => [p.client_part_id, p.amount_kobo]), [['online-cash', 5_000], ['part-paid-2:offline-cash', 15_000]]);
+    const record = await saleRow('part-paid-2');
+    assert.equal(record.status, 'Paid'); assert.equal(record.amount_paid, 200);
+    assert.deepEqual(record.payments.map(p => [p.method, p.amount]), [['Cash', 50], ['Cash', 150]]);
+    assert.equal(await currentStock(), 8);
+  });
+
+  it('refuses offline transfer or card payments that would pay more than what the online checkout still owes', async () => {
+    const id = await partPaidOnline('part-paid-3');
+    const res = await api('/offline-sales', sale([transfer(20_000)], { id: 'part-paid-3', customerId: String(customer), customerName: 'Buyer' }));
+    assert.equal(res.status, 400);
+    assert.match(res.data.message, /₦50\.00 of this sale was paid before the till went offline.*more than the ₦150\.00 still to pay/);
+    // Nothing recorded: no sale, the online checkout and its hold are as they were.
+    assert.equal(await db.model('Sale').countDocuments(), 0);
+    const row = await checkout(id);
+    assert.equal(row.status, 'awaiting'); assert.equal(row.reservation_state, 'held');
+    assert.equal(counted(row), 5_000);
+    assert.equal(await currentStock(), 10);
+  });
+
   it('a manager can cancel an offline sale left unfinished after a rejection, and its stock comes back', async () => {
     const body = sale([{ method: 'Cash', amount: 10_000 }, transfer(10_000)]);
     const { checkoutId } = (await api('/offline-sales', body)).data.data;

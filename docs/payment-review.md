@@ -212,6 +212,9 @@ receipt photo. The customer leaves with the goods; the receipt says "Payment und
   and `photo_pending: true` when the till has a photo still to send. The answer carries `checkoutId`, `checkoutStatus` and
   `reviewSubmissions: [{ clientSubmissionId, submissionId }]`; a repeat returns the same. An online checkout already open
   under the same `clientSaleId` becomes this checkout: its hold is released and its open submissions are cancelled.
+  Parts it already had confirmed stay (`offlineRest` in checkout.service.ts): the offline cash is cut to what was still to pay,
+  and transfer/card payments that come to more than that are refused with a 400 (the till marks the sale as needing attention;
+  nothing is recorded and the checkout stays as it was, for a manager to finish or cancel). Money is never counted twice.
 - **Photo:** the till's outbox then sends `POST /pos/checkouts/:id/payment-review` (multipart, same `clientSubmissionId`,
   `photo`) with any PIN session on that till or the device sync token. It stores the photo once and clears
   `photo_pending`; repeats, and payments without a photo, change nothing. The till deletes its copy only after a 2xx.

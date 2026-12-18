@@ -204,22 +204,23 @@ export class OfflineSalesService {
     // Cash, plus (offline mode phase 4) transfer/card payments that go to payment review.
     const payments = offlinePayments(payload.payments, claimedTotal);
     if ('error' in payments) throw new BadRequestException(payments.error);
-    const review = payments.reviews.length ? { cashier: cashier.person, recordedAt, totalKobo: claimedTotal, cashKobo: payments.cashKobo,
-      reviews: payments.reviews, shiftId: text(payload.shiftId, 150) || undefined } : undefined;
+    const offline = { cashier: cashier.person, recordedAt, totalKobo: claimedTotal, payments, shiftId: text(payload.shiftId, 150) || undefined };
 
     try {
       return await this.pos.inventoryTransaction(async () => {
         await this.pos.lockPaymentProducts({ lines });
-        const make = () => this.createSale({ payload, lines, hub, device, hubId, clientSaleId, recordedAt, cashier, orderDiscountKobo, claimedTotal, payments });
-        const completed = await this.checkouts.completeOffline(clientSaleId, hubId, String(user.deviceId), make, review);
+        // An online checkout with this clientSaleId may have money confirmed already: then the sale is paid
+        // by those parts plus offline payments for the rest only (completeOffline, offlineRest).
+        const make = (paid: OfflinePayments) => this.createSale({ payload, lines, hub, device, hubId, clientSaleId, recordedAt, cashier, orderDiscountKobo, claimedTotal, payments: paid });
+        const completed = await this.checkouts.completeOffline(clientSaleId, hubId, String(user.deviceId), make, offline);
         let sale: any;
         if (completed) sale = await this.model('Sale').findById(completed.saleId).lean();
         else {
-          const made = await make();
+          const made = await make(payments);
           sale = made.sale;
-          if (review) await this.checkouts.openOfflineReview({ ...review, sale, snapshot: made.snapshot });
+          if (payments.reviews.length) await this.checkouts.openOfflineReview({ ...offline, cashKobo: payments.cashKobo, reviews: payments.reviews, sale, snapshot: made.snapshot });
         }
-        return { data: { ...(await this.saleView(sale)), recordedAt: sale.recorded_at, syncedAt: sale.synced_at, completedCheckout: Boolean(completed && !review) }, idempotent: false };
+        return { data: { ...(await this.saleView(sale)), recordedAt: sale.recorded_at, syncedAt: sale.synced_at, completedCheckout: Boolean(completed && !payments.reviews.length) }, idempotent: false };
       });
     } catch (error: any) {
       // Two sends of the same sale at once: the second finds the first.
