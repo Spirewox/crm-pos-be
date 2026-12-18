@@ -5,7 +5,8 @@ import {
 } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Model, Types } from 'mongoose';
-import { CheckoutService } from './checkout.service';
+import { CASH_TO_GIVE_BACK, CheckoutService } from './checkout.service';
+import { storedParts } from './payment-parts';
 import { PosJwtPayload } from './pos-auth';
 
 const cents = (value: any) => Math.round(Number(value || 0) * 100);
@@ -271,6 +272,37 @@ export class TransactionsService {
     return this.display(user, rows[0]);
   }
 
+  /**
+   * What the till needs to say where a checkout's payment stands (the status badge): how much of a split
+   * sale is paid, the payment review state, who cancelled it and why, and money still to give back.
+   */
+  private async checkoutPayment(row: any) {
+    const parts = storedParts(row);
+    const paidKobo = parts.filter((p) => p.status === 'confirmed').reduce((sum, p) => sum + p.amount_kobo, 0);
+    const review = row.payment_review;
+    const cancelSubmission = review?.state === 'cancelled'
+      ? (review.submissions ?? []).find((s: any) => s.decision === 'cancelled')
+      : undefined;
+    const cancelled = row.status !== 'cancelled' ? null
+      : row.abandoned ? { byName: row.abandoned.by_name ?? null, reason: row.abandoned.reason ?? null }
+        : cancelSubmission ? { byName: cancelSubmission.decided_by_name ?? null, reason: cancelSubmission.decision_reason ?? null }
+          : { byName: row.cancelled_by_name ?? null, reason: null };
+    const giveBack = row.status === 'cancelled'
+      ? await this.db.db!.collection(CASH_TO_GIVE_BACK).findOne({ checkout: row._id, status: 'open' }, { projection: { amount_kobo: 1 } })
+      : null;
+    return {
+      dueKobo: row.due_kobo ?? row.total_kobo ?? 0,
+      paidKobo,
+      split: parts.length > 1 || (parts.length === 1 && paidKobo > 0 && paidKobo < (row.due_kobo ?? 0)),
+      reviewState: review?.state ?? null,
+      rejected: ['awaiting', 'review', 'payment_review'].includes(row.status)
+        && (review?.state === 'rejected' || parts.some((p) => p.status === 'rejected')),
+      cancelled,
+      giveBackKobo: giveBack?.amount_kobo ?? 0,
+      expired: false,
+    };
+  }
+
   private async display(user: PosJwtPayload, entry: any) {
     const names = {
       checkout: 'PosCheckout',
@@ -462,6 +494,13 @@ export class TransactionsService {
       tillName: device?.label,
       totalKobo: row.total_kobo ?? row.cart_total_kobo ?? cents(row.amount),
       receipt,
+      payment: entry.source === 'checkout'
+        ? await this.checkoutPayment(row)
+        : entry.source === 'transfer'
+          ? { dueKobo: row.cart_total_kobo ?? 0, paidKobo: entry.status === 'completed' ? (row.cart_total_kobo ?? 0) : 0, split: false,
+            reviewState: null, rejected: false, cancelled: entry.status === 'cancelled' ? { byName: null, reason: null } : null, giveBackKobo: 0,
+            expired: row.status === 'expired' }
+          : null,
       checkoutId:
         entry.source === 'checkout' &&
         canManage &&

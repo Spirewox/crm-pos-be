@@ -48,6 +48,13 @@ const collecting = (row: any) => row.due_kobo > 0 && COLLECTING.includes(row.sta
 const roomFor = (totals: PartTotals) => totals.remainingKobo + totals.replaceableKobo;
 const partId = () => randomUUID();
 const DECIDED = { approve: 'approved', reject: 'rejected', cancel: 'cancelled' } as const;
+/** An unfinished checkout with money taken shows as a warning after this long. */
+export const UNFINISHED_WARN_MS = 30 * 60_000;
+/** Moniepoint requests that may still be paid on the terminal: a manager waits for them before cancelling. */
+const LIVE_ON_TERMINAL = ['pending', 'unknown', 'review'];
+const LIVE_MONIEPOINT = 'A Moniepoint payment is still in progress on the terminal. Wait for it to finish (up to 5 minutes) or check the terminal, then try again.';
+/** The CRM's audit trail (fud-farmer-crm-be src/audit-trail): the till writes its manager cancels there too. */
+const CRM_AUDIT_LOGS = 'auditlogs';
 const reviewView = (review: any) => review ? {
   state: review.state, error: review.error || null,
   submissions: (review.submissions || []).map((s: any) => ({ id: s.id, method: s.method, amountKobo: s.amount_kobo,
@@ -248,6 +255,98 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       'payment_review.state': { $in: OPEN_REVIEW_STATES }, ...(user.role === 'manager' ? {} : { cashier: user.sub }) })
       .sort({ 'payment_review.updated_at': -1 }).limit(100);
     return { data: await Promise.all(rows.map(row => this.view(row))) };
+  }
+
+  /**
+   * Unfinished checkouts: open ones where money was already taken, or a part was rejected or paid on a
+   * Moniepoint request that is no longer live. Cashier: own (for the shift-close warning); manager: the outlet.
+   */
+  async unfinished(user: PosJwtPayload) {
+    await this.actor(user);
+    const rows = await this.model('PosCheckout').find({ hub: user.hubId, status: { $in: COLLECTING },
+      'parts.status': { $in: ['confirmed', 'rejected'] }, ...(user.role === 'manager' ? {} : { cashier: user.sub }) })
+      .sort({ createdAt: 1 }).limit(100);
+    const now = Date.now();
+    return { data: await Promise.all(rows.map(async row => {
+      const live = await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: LIVE_ON_TERMINAL } });
+      const taken = storedParts(row).some(p => p.status === 'confirmed');
+      return { ...(await this.view(row)), unfinished: {
+        stale: taken && now - new Date(row.createdAt).getTime() > UNFINISHED_WARN_MS,
+        moniepointLive: Boolean(live),
+        canCancel: user.role === 'manager' && !live && row.payment_review?.state !== 'deciding',
+        cancelRequested: Boolean(row.abandon_request),
+      } };
+    })) };
+  }
+
+  /** A manager cancels an unfinished checkout at the till (reason required). */
+  async abandon(user: PosJwtPayload, id: string, input: any) {
+    if (user.role !== 'manager') throw new ForbiddenException('Only a manager can cancel a checkout after money was taken.');
+    const row = await this.row(user, id);
+    const { staff } = await this.actor(user, row);
+    const reason = text(input?.reason, 500);
+    if (!reason) throw new BadRequestException('Say why the sale is cancelled.');
+    const done = await this.abandonRow(row._id, { by: staff._id, by_name: staff.full_name, reason, source: 'till' });
+    if (done) await this.db.db!.collection(CRM_AUDIT_LOGS).insertOne({
+      timestamp: new Date(), user: staff._id, user_name: staff.full_name, action: 'POS_CHECKOUT_CANCELLED', entity_type: 'Sale',
+      entity_id: String(row._id), category: 'sales', hub: row.hub, createdAt: new Date(), updatedAt: new Date(),
+      details: `Cancelled unfinished till sale ${row.client_sale_id} at the till. Reason: ${reason}`,
+    });
+    return this.view(await this.model('PosCheckout').findById(id));
+  }
+
+  /**
+   * Cancels an unfinished checkout the way a reviewer cancel does: parts under review are cancelled, money
+   * already taken goes on cash to give back, held stock is released and no sale is recorded. Returns false
+   * when it was already cancelled, so repeating it changes nothing.
+   */
+  private async abandonRow(id: Types.ObjectId, by: { by: unknown; by_name: string; reason: string; source: 'till' | 'crm' }) {
+    return this.atomic(async () => {
+      const row = await this.lock(id);
+      if (row.status === 'cancelled') {
+        if (row.abandon_request) { row.abandon_request = undefined; await row.save(); }
+        return false;
+      }
+      if (!COLLECTING.includes(row.status)) throw new ConflictException('This sale is already complete. Refunds are done in the CRM.');
+      if (row.payment_review?.state === 'deciding') throw new ConflictException('A reviewer is deciding part of this payment right now. Try again in a moment.');
+      if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: LIVE_ON_TERMINAL } })) throw new ConflictException(LIVE_MONIEPOINT);
+      const now = new Date();
+      const parts = this.ensureParts(row);
+      for (const part of parts) if (part.status === 'under_review') Object.assign(part, { status: 'cancelled', note: 'Sale cancelled by a manager' });
+      const review = row.payment_review;
+      if (review) {
+        for (const s of review.submissions || []) if (!s.decision) Object.assign(s, { decision: 'cancelled', decision_reason: by.reason, decided_by: by.by, decided_by_name: by.by_name, decided_at: now });
+        review.state = 'cancelled'; review.updated_at = now; delete review.error;
+        row.markModified('payment_review');
+      }
+      await this.giveBack(row, parts, by);
+      await this.closeUnsentAttempts(row._id);
+      if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
+      row.transfer_grace_until = undefined;
+      row.abandoned = { by: by.by, by_name: by.by_name, reason: by.reason, source: by.source, at: now };
+      row.abandon_request = undefined; row.abandon_error = undefined;
+      row.status = 'cancelled';
+      await row.save();
+      await saveLiveNotice(this.db, { sourceKey: `payment-review-cancelled:${row._id}`, audience: { kind: 'till', hubId: String(row.hub), tillId: row.device_id },
+        kind: 'payment-review-cancelled', title: 'Sale cancelled', reference: row.client_sale_id, message: by.reason });
+      return true;
+    });
+  }
+
+  /** Applies cancels CRM reviewers asked for (abandon_request); the CRM wrote the audit entry. */
+  private async applyAbandonRequests() {
+    const due = await this.model('PosCheckout').find({ 'abandon_request.at': { $exists: true } }).select('_id abandon_request').limit(10).lean();
+    for (const candidate of due as any[]) {
+      const request = candidate.abandon_request;
+      try {
+        await this.abandonRow(candidate._id, { by: request.by, by_name: request.by_name, reason: request.reason, source: 'crm' });
+      } catch (error: any) {
+        if (error?.code === 112 || error?.errorLabels?.includes?.('TransientTransactionError')) continue;
+        // Sent back to the CRM with the reason (a payment still on the terminal, a sale that just completed).
+        await this.model('PosCheckout').updateOne({ _id: candidate._id, 'abandon_request.at': request.at },
+          { $set: { abandon_error: safeMessage(error) || 'The sale could not be cancelled' }, $unset: { abandon_request: '' } });
+      }
+    }
   }
 
   async list(user: PosJwtPayload, before?: string) {
@@ -968,7 +1067,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   }
 
   async cancel(user: PosJwtPayload, id: string) {
-    await this.row(user, id);
+    const { staff } = await this.actor(user, await this.row(user, id));
     await this.atomic(async () => {
       const row = await this.lock(id);
       if (row.status === 'cancelled') return;
@@ -977,11 +1076,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       // Split payments: once a part is taken or with the reviewers, the money has to be dealt with first.
       const taken = storedParts(row);
       if (taken.some(p => p.status === 'under_review')) throw new ConflictException('Part of this payment is with the reviewers. Only a reviewer can cancel the sale.');
-      if (taken.some(p => p.status === 'confirmed')) throw new ConflictException('Part of this payment is already taken. Collect the rest, or ask a reviewer to cancel the sale.');
+      if (taken.some(p => p.status === 'confirmed')) throw new ConflictException('Part of this payment is already taken. Collect the rest, or ask a manager to cancel the sale.');
       if (await this.model('PosPaymentAttempt').exists({ checkout: row._id, status: { $in: ['pending', 'unknown', 'review', 'paid'] } })) throw new ConflictException('A payment may still arrive. Check the provider before cancelling.');
       await this.closeUnsentAttempts(row._id);
       if (row.reservation_state === 'held') { await this.pos.releasePayment(row.allocations); row.reservation_state = 'released'; }
       row.transfer_grace_until = undefined;
+      row.cancelled_by_name = staff.full_name;
       row.status = 'cancelled'; await row.save();
     });
     return this.view(await this.model('PosCheckout').findById(id));
@@ -1117,6 +1217,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     try {
       await this.convertExpiredTransfers();
       await this.applyReviewDecisions();
+      await this.applyAbandonRequests();
       if (bullmqReconciliationEnabled()) return;
       for (let i = 0; i < 10; i++) {
         if (await this.processInbox() === 'empty') break;

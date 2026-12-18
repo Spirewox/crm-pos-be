@@ -20,6 +20,12 @@ export const PosCheckoutSchema = new Schema({
   parts: { type: [Schema.Types.Mixed], default: undefined },
   // Live Moniepoint attempts the cashier took the money for another way; they no longer hold any amount.
   superseded_attempts: { type: [String], default: undefined },
+  // Unfinished checkouts: a CRM reviewer asks the worker to cancel one (docs/payment-review.md), and who cancelled it.
+  abandon_request: Schema.Types.Mixed,
+  abandon_error: String,
+  abandoned: Schema.Types.Mixed,
+  /** Who cancelled a checkout from the till before any money was taken. */
+  cancelled_by_name: String,
   transfer_grace_until: Date, transfer_remind_at: Date,
 }, { collection: 'pos_checkouts', timestamps: true });
 PosCheckoutSchema.index({ hub: 1, cashier: 1, createdAt: -1 });

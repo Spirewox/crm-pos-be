@@ -151,3 +151,46 @@ When a reviewer cancels a sale that already has confirmed parts, the POS worker 
   cancelled_by, cancelled_by_name, reason, status: 'open' | 'given_back', created_at, updated_at,
   given_back_by?, given_back_by_name?, given_back_at?, given_back_note? }   // the given_back fields are set by the CRM
 ```
+
+## Unfinished checkouts
+
+A customer can pay part of a split sale (cash, say) and leave. The cashier can't cancel once money is taken, so a
+manager cancels it instead, with a reason:
+
+- **At the till:** a hub manager calls `POST /pos/checkouts/:id/abandon` with `{ reason }`. `GET /pos/checkouts?unfinished=1`
+  lists open checkouts that have a confirmed or rejected part. A manager sees the whole outlet; a cashier sees only their
+  own, for the shift-close warning. Each row carries `unfinished: { stale, moniepointLive, canCancel, cancelRequested }`.
+  `stale` means money was taken and the checkout is over 30 minutes old.
+- **From the CRM:** a person with `review_payments` writes a guarded request, and the POS worker applies it on its next tick:
+
+```js
+pos_checkouts.updateOne(
+  { _id, status: { $in: ['awaiting', 'review', 'payment_review'] }, abandon_request: { $exists: false } },
+  { $set: { abandon_request: { by, by_name, reason, at } }, $unset: { abandon_error: '' } },
+)
+```
+
+  If the worker refuses, it removes `abandon_request` and sets `abandon_error` with the reason. It refuses when a
+  Moniepoint request is still live on the terminal, the sale completed meanwhile, or a reviewer is deciding a part.
+  The CRM writes its own audit entry.
+
+A cancel does what a reviewer cancel does:
+
+- Parts under review and open submissions are cancelled.
+- Confirmed parts go on `pos_cash_to_give_back`.
+- Held stock is released and no sale is recorded.
+- The till gets the `payment-review-cancelled` notice.
+- `abandoned: { by, by_name, reason, source: 'till' | 'crm', at }` is set.
+- A till cancel also writes `POS_CHECKOUT_CANCELLED` to the CRM's `auditlogs`.
+
+Cancelling an already cancelled checkout changes nothing. While a Moniepoint request is pending, unknown or in
+review, the cancel is refused: wait for it, which takes up to 5 minutes, or check the terminal.
+
+### Status on the till's transaction list
+
+`GET /pos/transactions` (and `/pos/transactions/:reference`) adds `payment` to checkout rows, so the till
+can show one status badge: `{ dueKobo, paidKobo, split, reviewState, rejected, cancelled: { byName, reason } | null,
+giveBackKobo, expired }`. `cancelled` comes from `abandoned` (manager or CRM cancel), the cancelling review
+decision, or `cancelled_by_name` (a till cancel before any money was taken). `giveBackKobo` is the open
+`pos_cash_to_give_back` amount. Legacy transfers get the same shape with `expired` set for expired requests.
+The words and colours live in crm-pos-mobile `src/lib/checkout-status.ts` and sales-os `lib/checkout-status.ts`.

@@ -25,8 +25,9 @@ export class CheckoutController {
 
   @Get('checkouts') @UseGuards(PosJwtGuard)
   list(@PosUser() user: PosJwtPayload, @Query('before') before?: string, @Query('completedSince') completedSince?: string,
-    @Query('paymentReview') paymentReview?: string) {
+    @Query('paymentReview') paymentReview?: string, @Query('unfinished') unfinished?: string) {
     if (paymentReview === 'open') return this.checkouts.openReviews(user);
+    if (unfinished === '1') return this.checkouts.unfinished(user);
     return completedSince ? this.checkouts.completedSince(user, completedSince) : this.checkouts.list(user, before);
   }
 
@@ -64,6 +65,10 @@ export class CheckoutController {
 
   @Post('checkouts/:id/cancel') @UseGuards(PosJwtGuard)
   cancel(@PosUser() user: PosJwtPayload, @Param('id') id: string) { return this.checkouts.cancel(user, id); }
+
+  /** A manager cancels an unfinished checkout (money taken, not complete) with a reason. */
+  @Post('checkouts/:id/abandon') @UseGuards(PosJwtGuard)
+  abandon(@PosUser() user: PosJwtPayload, @Param('id') id: string, @Body() body: Record<string, unknown>) { return this.checkouts.abandon(user, id, body); }
 
   @Get('customers/:id/credits') @UseGuards(PosJwtGuard)
   credits(@PosUser() user: PosJwtPayload, @Param('id') id: string) { return this.checkouts.credits(user, id); }

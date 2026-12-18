@@ -11,7 +11,7 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const { Types } = require('mongoose');
 
 describe('split payments', () => {
-  let replica, app, db, service, base, provider, token;
+  let replica, app, db, service, base, provider, token, managerToken;
   const hub = new Types.ObjectId(), cashier = new Types.ObjectId(), manager = new Types.ObjectId(), customer = new Types.ObjectId(), product = new Types.ObjectId();
   const reviewer = new Types.ObjectId();
   const requests = new Map();
@@ -26,6 +26,18 @@ describe('split payments', () => {
     return { status: response.status, data: await response.json() };
   }
   const get = async id => (await api('/checkouts/' + id)).data;
+  async function asManager(path, body) {
+    const response = await fetch(base + '/pos' + path, { method: body === undefined ? 'GET' : 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${managerToken}` }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: response.status, data: await response.json() };
+  }
+  // What the CRM writes when a reviewer cancels an unfinished checkout, then one worker tick.
+  async function crmCancel(id, reason = 'Customer left') {
+    const result = await db.collection('pos_checkouts').updateOne({ _id: new Types.ObjectId(id), status: { $in: ['awaiting', 'review', 'payment_review'] }, abandon_request: { $exists: false } },
+      { $set: { abandon_request: { by: reviewer, by_name: 'Reviewer', reason, at: new Date() } }, $unset: { abandon_error: '' } });
+    await service.tick();
+    return result.modifiedCount;
+  }
   async function create(id, overrides) { const r = await api('/checkouts', draft(id, overrides)); assert.equal(r.status, 201, JSON.stringify(r.data)); return r.data; }
   const cash = (row, amountKobo, clientPartId = 'cash-' + amountKobo) => api(`/checkouts/${row.id}/confirm-received`, {
     amountKobo, clientPartId, actualMethod: 'Cash', account: 'Cash drawer', reason: 'Split payment', confirmed: true });
@@ -96,11 +108,12 @@ describe('split payments', () => {
     base = await app.getUrl(); db = app.get(getConnectionToken()); service = app.get(CheckoutService);
     await Promise.all(Object.values(db.models).map(model => model.init()));
     token = app.get(JwtService).sign(actor);
+    managerToken = app.get(JwtService).sign({ ...actor, sub: String(manager), role: 'manager' });
   });
   after(async () => { delete process.env.POS_LIVE_ENABLED; await app?.close(); await replica?.stop(); if (provider) await new Promise(resolve => provider.close(resolve)); });
   beforeEach(async () => {
     for (const model of Object.values(db.models)) await model.collection.deleteMany({});
-    await db.db.collection('pos_cash_to_give_back').deleteMany({}); await db.db.collection('pos_live_notices').deleteMany({});
+    await db.db.collection('pos_cash_to_give_back').deleteMany({}); await db.db.collection('pos_live_notices').deleteMany({}); await db.db.collection('auditlogs').deleteMany({});
     requests.clear();
     const cashierRole = await db.model('Role').create({ name: 'cashier' }), managerRole = await db.model('Role').create({ name: 'hub_manager' });
     await db.model('Hub').create({ _id: hub, hub_name: 'Lagos', hub_manager: manager, is_active: true });
@@ -302,5 +315,77 @@ describe('split payments', () => {
     assert.deepEqual(current.payments.map(p => [p.method, p.amount, p.balance_after]), [['Cash', 40, 160], ['Transfer', 60, 100]]);
     assert.equal((await get(collection.data.id)).status, 'completed');
     assert.equal(await db.model('Sale').countDocuments(), 1);
+  });
+
+  describe('unfinished checkouts', () => {
+    it('lets a manager cancel a checkout the customer left after paying cash, and only once', async () => {
+      const row = await create('left-after-cash');
+      await cash(row, 6000);
+      assert.equal((await api(`/checkouts/${row.id}/cancel`, {})).status, 409, 'the cashier still cannot cancel');
+      assert.equal((await api(`/checkouts/${row.id}/abandon`, { reason: 'Left' })).status, 403, 'nor use the manager cancel');
+      const before = (await api(`/transactions/${encodeURIComponent(row.clientSaleId)}`)).data;
+      assert.deepEqual([before.status, before.payment.paidKobo, before.payment.dueKobo, before.payment.cancelled], ['awaiting', 6000, row.dueKobo, null], 'the till list shows it part paid');
+      const listed = (await asManager('/checkouts?unfinished=1')).data.data;
+      assert.deepEqual(listed.map(c => [c.id, c.paidKobo, c.unfinished.stale, c.unfinished.canCancel]), [[row.id, 6000, false, true]]);
+      assert.equal((await api('/checkouts?unfinished=1')).data.data[0].unfinished.canCancel, false, 'the cashier sees it but cannot cancel it');
+      assert.equal((await asManager(`/checkouts/${row.id}/abandon`, { reason: '  ' })).status, 400, 'a reason is required');
+      const cancelled = await asManager(`/checkouts/${row.id}/abandon`, { reason: 'Customer left without paying the rest' });
+      assert.equal(cancelled.status, 201, JSON.stringify(cancelled.data));
+      assert.equal(cancelled.data.status, 'cancelled');
+      assert.deepEqual(await stock(), { current: 10, reserved: 0 });
+      assert.equal(await db.model('Sale').countDocuments(), 0);
+      const [record] = await db.db.collection('pos_cash_to_give_back').find().toArray();
+      assert.deepEqual([record.amount_kobo, record.cancelled_by_name, record.reason, record.status], [6000, 'Manager', 'Customer left without paying the rest', 'open']);
+      const shown = (await api(`/transactions/${encodeURIComponent(row.clientSaleId)}`)).data;
+      assert.deepEqual([shown.status, shown.checkoutId, shown.payment.cancelled, shown.payment.giveBackKobo],
+        ['cancelled', null, { byName: 'Manager', reason: 'Customer left without paying the rest' }, 6000], 'the till list shows who cancelled, why and what is owed back');
+      assert.deepEqual(record.parts.map(p => [p.method, p.amount_kobo]), [['Cash', 6000]]);
+      assert.equal((await db.db.collection('pos_live_notices').findOne({ kind: 'payment-review-cancelled' }))?.message, 'Customer left without paying the rest');
+      const [audit] = await db.db.collection('auditlogs').find().toArray();
+      assert.deepEqual([audit.action, audit.user_name, String(audit.hub)], ['POS_CHECKOUT_CANCELLED', 'Manager', String(hub)]);
+      assert.match(audit.details, /Customer left without paying the rest/);
+      // Cancelling again changes nothing.
+      assert.equal((await asManager(`/checkouts/${row.id}/abandon`, { reason: 'Again' })).status, 201);
+      assert.equal(await crmCancel(row.id), 0);
+      assert.equal(await db.db.collection('pos_cash_to_give_back').countDocuments(), 1);
+      assert.equal(await db.db.collection('auditlogs').countDocuments(), 1);
+      assert.deepEqual((await asManager('/checkouts?unfinished=1')).data.data, []);
+    });
+
+    it('cancels from the CRM through the worker, including a part still under review', async () => {
+      const row = await create('crm-cancel');
+      await cash(row, 6000);
+      await review(row, 5000);
+      assert.equal(await crmCancel(row.id, 'Customer gone'), 1);
+      const cancelled = await get(row.id);
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(cancelled.paymentReview.state, 'cancelled');
+      assert.equal(cancelled.paymentReview.submissions[0].decision, 'cancelled');
+      assert.deepEqual(cancelled.parts.map(p => [p.method, p.status]), [['Cash', 'confirmed'], ['Transfer', 'cancelled']]);
+      const raw = await db.model('PosCheckout').findById(row.id).lean();
+      assert.equal(raw.abandon_request, undefined);
+      assert.deepEqual([raw.abandoned.by_name, raw.abandoned.source], ['Reviewer', 'crm']);
+      const [record] = await db.db.collection('pos_cash_to_give_back').find().toArray();
+      assert.equal(record.amount_kobo, 6000, 'only the money taken, not the part that was under review');
+      assert.deepEqual(await stock(), { current: 10, reserved: 0 });
+    });
+
+    it('refuses while a Moniepoint request is live, and warns once money has waited 30 minutes', async () => {
+      const row = await create('live-moniepoint');
+      await cash(row, 5000);
+      assert.equal((await moniepoint(row)).status, 201);
+      const refused = await asManager(`/checkouts/${row.id}/abandon`, { reason: 'Left' });
+      assert.equal(refused.status, 409);
+      assert.match(refused.data.message, /Moniepoint payment is still in progress/);
+      assert.equal(await crmCancel(row.id), 1);
+      const raw = await db.model('PosCheckout').findById(row.id).lean();
+      assert.equal(raw.status, 'awaiting');
+      assert.equal(raw.abandon_request, undefined);
+      assert.match(raw.abandon_error, /Moniepoint payment is still in progress/);
+      await db.collection('pos_checkouts').updateOne({ _id: raw._id }, { $set: { createdAt: new Date(Date.now() - 31 * 60_000) } });
+      const [listed] = (await asManager('/checkouts?unfinished=1')).data.data;
+      assert.deepEqual([listed.unfinished.stale, listed.unfinished.moniepointLive, listed.unfinished.canCancel], [true, true, false]);
+      assert.deepEqual(await stock(), { current: 10, reserved: 2 }, 'the stock stays held');
+    });
   });
 });
