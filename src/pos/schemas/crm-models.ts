@@ -32,6 +32,8 @@ export const HubSchema = new Schema(
     pos_manual_payment_confirmation: { type: Boolean, default: false },
     // Offline mode phase 2: tills here let people who signed in online sign in offline (offlineSignIn).
     pos_offline_sign_in: { type: Boolean, default: true },
+    // Offline mode phase 3: tills here may sell for cash with the network down (offlineSales).
+    pos_offline_sales: { type: Boolean, default: true },
     hub_address: String,
     hub_phone: String,
     hub_manager: { type: Schema.Types.ObjectId, ref: 'User' },
@@ -109,6 +111,20 @@ export const SaleSchema = new Schema(
     reversal_of: String,
     reversal_kind: String,
       credit_balance_kobo: Number,
+    // Offline mode phase 3 (POST /pos/offline-sales): a cash sale made with the network down.
+    // `date` is when the till made it (recorded_at); synced_at is when the server got it.
+    offline: Boolean,
+    recorded_at: Date,
+    synced_at: Date,
+    /** Stock the sale took beyond the batches' saved balances, per product (flagged for a manager). */
+    offline_shortfall: {
+      type: [new Schema({ product: { type: Schema.Types.ObjectId, ref: 'Product' }, product_name: String, quantity: Number }, { _id: false })],
+      default: undefined,
+    },
+    /** The offline checks that raised a review (offline_stock_shortfall, offline_price_difference, ...). */
+    offline_flags: { type: [String], default: undefined },
+    /** The open review of this sale (the CRM's credit_reviews), as the CRM sets it when someone flags a sale. */
+    review_id: { type: Schema.Types.ObjectId, default: undefined },
   },
   { collection: 'sales', timestamps: true },
 );
@@ -130,6 +146,8 @@ export const CustomerSchema = new Schema(
     joined_date: { type: Date, default: Date.now },
     total_orders: { type: Number, default: 0 },
     total_spent: { type: Number, default: 0 },
+    // Offline mode phase 3: the till's id for a customer it created offline, so a resend finds it.
+    pos_client_id: { type: String, index: { unique: true, sparse: true } },
   },
   { collection: 'customers', timestamps: true },
 );

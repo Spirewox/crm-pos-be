@@ -12,6 +12,7 @@ import { PosTransferService } from './pos-transfer.service';
 import { PosJwtGuard } from './pos-auth';
 import { CheckoutController } from './checkout.controller';
 import { CheckoutService } from './checkout.service';
+import { OfflineSalesService } from './offline-sales.service';
 import { TransactionsService } from './transactions.service';
 import { TransactionsController } from './transactions.controller';
 import { PspAuditService } from './psp-audit.service';
@@ -76,7 +77,7 @@ import {
     }),
   ],
   controllers: [PosController, CheckoutController, TransactionsController, PaymentAuditController, PushController],
-  providers: [PosService, PosPasskeyService, PosTransferService, PosJwtGuard, CheckoutService, TransactionsService,
+  providers: [PosService, PosPasskeyService, PosTransferService, PosJwtGuard, CheckoutService, OfflineSalesService, TransactionsService,
     PspAuditService, { provide: 'PSP_AUDIT', useExisting: PspAuditService }, { provide: APP_FILTER, useClass: PaymentAuditFilter }, PaymentReadinessLog,
     { provide: POS_PUSH, inject: [getConnectionToken()], useFactory: async (db: Connection) => {
       const push = new PosPush(db.db!);

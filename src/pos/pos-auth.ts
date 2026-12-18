@@ -37,7 +37,7 @@ export type PosOutboxActor = PosJwtPayload | PosDeviceJwtPayload;
 export const DEVICE_TOKEN_REFUSED = 'A cashier must be signed in for this';
 const ALLOW_DEVICE_TOKEN = 'pos:allow-device-token';
 
-/** Lets a device sync token use this route: the outbox endpoints only (shifts, assists, stock counts). */
+/** Lets a device sync token use this route: the outbox endpoints only (shifts, assists, stock counts, offline sales and customers, the customer cache). */
 export const AllowDeviceToken = () => SetMetadata(ALLOW_DEVICE_TOKEN, true);
 
 export const isDeviceToken = (user: PosOutboxActor): user is PosDeviceJwtPayload => user.role === 'device';

@@ -65,8 +65,9 @@ type HubDoc = {
   ownership_type?: string | null;
   hub_manager?: Types.ObjectId | null;
   pos_offline_sign_in?: boolean;
+  pos_offline_sales?: boolean;
 };
-type ProductDoc = {
+export type ProductDoc = {
   _id: Types.ObjectId;
   sku: string;
   name: string;
@@ -295,6 +296,8 @@ export class PosService implements OnModuleDestroy {
       maxDiscountPct: POS_MAX_DISCOUNT_PCT,
       // Offline mode phase 2: on unless the location turned it off.
       offlineSignIn: h.pos_offline_sign_in !== false,
+      // Offline mode phase 3: on unless the location turned it off.
+      offlineSales: h.pos_offline_sales !== false,
     };
   }
 
@@ -906,7 +909,8 @@ export class PosService implements OnModuleDestroy {
     });
   }
 
-  private async openBatches(product: ProductDoc, stockLogs?: any[]) {
+  /** Open batches, each capped at its saved balance, less stock held for open checkouts. Also used by offline sales. */
+  async openBatches(product: ProductDoc, stockLogs?: any[]) {
     const logs = stockLogs ?? await this.stockLogModel
       .find({ item: product._id })
       .sort({ date: 1, createdAt: 1, _id: 1 })
@@ -1093,7 +1097,7 @@ export class PosService implements OnModuleDestroy {
     };
   }
 
-  private async writeStockLog(input: {
+  async writeStockLog(input: {
     product: ProductDoc;
     type: 'SALE';
     quantity: number;
@@ -1161,7 +1165,7 @@ export class PosService implements OnModuleDestroy {
    * Move the batch's saved balance by `change`. The replay only caps it: old
    * mislabelled logs can make the replay show stock that is not on the shelf.
    */
-  private async syncSavedBatchBalances(productId: Types.ObjectId, batchNumber: string, change: number) {
+  async syncSavedBatchBalances(productId: Types.ObjectId, batchNumber: string, change: number) {
     const replay = await this.computeRemainingBatches(productId);
     const replayed = replay.filter(row => row.batchNumber === batchNumber).reduce((sum, row) => sum + row.quantityRemaining, 0);
     const rows = await this.stockLogModel.find({ item: productId, batch_number: batchNumber, quantity: { $gt: 0 }, type: { $in: ['PURCHASE', 'RETURN', 'TRANSFER', 'ADJUSTMENT'] } }).sort({ date: 1, createdAt: 1, _id: 1 });

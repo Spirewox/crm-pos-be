@@ -8,6 +8,7 @@ import { PosService } from './pos.service';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { PosTransferService } from './pos-transfer.service';
 import { CheckoutService } from './checkout.service';
+import { OfflineSalesService } from './offline-sales.service';
 import { androidAppVersion } from './app-version';
 
 export const REVERSALS_IN_CRM = 'Refunds and voids are done in the CRM';
@@ -19,6 +20,7 @@ export class PosController {
     private readonly passkeys: PosPasskeyService,
     private readonly transfers: PosTransferService,
     private readonly checkouts: CheckoutService,
+    private readonly offlineSales: OfflineSalesService,
     @Inject('PSP_AUDIT') private readonly audit: PspAuditService,
   ) {}
 
@@ -176,6 +178,30 @@ export class PosController {
   @Post('sales/quote')
   quoteSale(@PosUser() user: PosJwtPayload, @Body() body: Record<string, unknown>) {
     return this.posService.quoteSale(user, body);
+  }
+
+  // Offline mode phase 3: the outlet's customers, kept on the till for offline sales.
+  @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
+  @Get('customers/cache')
+  customerCache(@PosUser() user: PosOutboxActor) {
+    return this.offlineSales.customerList(user);
+  }
+
+  // Offline mode phase 3: a customer added on the till offline, sent ahead of its sale.
+  @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
+  @Post('offline-customers')
+  offlineCustomer(@PosUser() user: PosOutboxActor, @Body() body: Record<string, unknown>) {
+    return this.offlineSales.createCustomer(user, body);
+  }
+
+  // Offline mode phase 3: a cash sale made with the network down. Always accepted (offline-sales.service).
+  @UseGuards(PosJwtGuard)
+  @AllowDeviceToken()
+  @Post('offline-sales')
+  offlineSale(@PosUser() user: PosOutboxActor, @Body() body: Record<string, unknown>) {
+    return this.offlineSales.record(user, body);
   }
 
   @UseGuards(PosJwtGuard)

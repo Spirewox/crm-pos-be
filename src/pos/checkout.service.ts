@@ -587,6 +587,34 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /**
+   * Offline mode phase 3: the till lost the network after this checkout was made and took cash
+   * offline under the same clientSaleId. Runs inside the offline sale's transaction: releases the
+   * stock the checkout still holds, lets `record` make the sale, then closes the checkout as
+   * completed so no second sale is made. Returns false when there is no open checkout to complete.
+   */
+  async completeOffline(clientSaleId: string, hubId: string, deviceId: string, record: () => Promise<Types.ObjectId>): Promise<Types.ObjectId | false> {
+    const found = await this.model('PosCheckout').findOne({ client_sale_id: clientSaleId }).select('_id hub device_id status kind').lean();
+    if (!found || found.kind !== 'sale' || ['completed', 'cancelled'].includes(found.status)) return false;
+    if (String(found.hub) !== hubId || found.device_id !== deviceId) throw new ForbiddenException('This sale belongs to another location or till');
+    const row = await this.lock(found._id);
+    if (row.status === 'completed' || row.status === 'cancelled') return false;
+    const held = row.reservation_state === 'held';
+    if (held) await this.pos.releasePayment(row.allocations);
+    const saleId = await record();
+    if (held) row.reservation_state = 'consumed';
+    const now = new Date();
+    if (row.payment_review && OPEN_REVIEW_STATES.includes(row.payment_review.state)) {
+      Object.assign(row.payment_review, { state: 'cancelled', updated_at: now, error: 'Paid in cash while the till was offline' });
+      row.markModified('payment_review');
+    }
+    row.sale_id = saleId; row.transfer_grace_until = undefined;
+    row.status = 'completed'; row.confirmed_at = now; row.confirmation_source = 'offline';
+    await row.save();
+    await this.closeUnsentAttempts(row._id);
+    return saleId;
+  }
+
   /** The receipt the till prints: final once completed, marked PAYMENT UNDER REVIEW while a reviewer checks the money. */
   private async receiptFor(row: any, payments: any[], status: 'completed' | 'payment_review', receiptPayment: Record<string, unknown>) {
     const snap = row.snapshot;

@@ -21,3 +21,23 @@ export function allocateFifo(rows: FifoBatch[], quantity: number, reserved: Reco
   }
   throw new Error('Insufficient available stock for this sale');
 }
+
+/**
+ * Offline sales only (specs/pos-offline-phase-3-offline-cash-sales.md): like allocateFifo, but never
+ * refuses. Each batch gives at most its balance; whatever is left over is the shortfall, which the
+ * sale records and a manager reviews. Batch balances are never taken below zero.
+ */
+export function allocateFifoCapped(rows: FifoBatch[], quantity: number): { allocations: FifoAllocation[]; shortfall: number } {
+  if (!Number.isFinite(quantity) || quantity <= 0) throw new Error('Quantity must be greater than zero');
+  const time = (date: Date | string | undefined) => date ? new Date(date).getTime() || 0 : 0;
+  const ordered = [...rows].sort((a, b) => time(a.date) - time(b.date) || time(a.createdAt) - time(b.createdAt) || a.id.localeCompare(b.id));
+  const allocations: FifoAllocation[] = [];
+  let remaining = quantity;
+  for (const batch of ordered) {
+    const take = Math.min(remaining, Math.max(0, batch.quantityRemaining));
+    if (take > 1e-9) allocations.push({ batch_number: batch.batchNumber, quantity: take, unit_cost: batch.unitCost, stock_log_id: batch.id });
+    remaining -= take;
+    if (remaining <= 1e-9) return { allocations, shortfall: 0 };
+  }
+  return { allocations, shortfall: Math.round(remaining * 1e6) / 1e6 };
+}
