@@ -32,6 +32,11 @@ export type PaymentPart = {
   confirmed_by_name?: string;
   /** Why a part stopped counting (a reviewer cancelled, Moniepoint paid for it instead, …). */
   note?: string;
+  /**
+   * A transfer or card part only (specs/pos-overpayment.md): what the customer sent beyond what was still
+   * to pay. `amount_kobo` is the part that counts towards the sale; the customer sent amount + overpaid.
+   */
+  overpaid_kobo?: number;
 };
 
 /** The live Moniepoint attempts' shape this module needs. */
@@ -123,6 +128,30 @@ export function fitPart(dueKobo: number, parts: PaymentPart[], amount: number, c
   return { ok: true, replace };
 }
 
+/** The most a transfer or card part may be over what's still to pay (₦1,000, agreed 2026-12-19). */
+export const OVERPAY_CAP_KOBO = 100_000;
+
+/**
+ * Whether a transfer or card part sent for review fits (specs/pos-overpayment.md). Customers often send a
+ * round figure a little over what they owe: up to OVERPAY_CAP_KOBO more is accepted. Only what's still to pay
+ * (after taking over every live Moniepoint request) counts towards the sale; the rest is `overpaidKobo`.
+ * Cash gives change instead, and Moniepoint charges the exact amount, so they keep `fitPart`.
+ */
+export function fitReviewPart(dueKobo: number, parts: PaymentPart[], amount: number):
+  { ok: true; replace: string[]; countedKobo: number; overpaidKobo: number } | { ok: false; reason: string } {
+  const fit = fitPart(dueKobo, parts, amount, true);
+  if (fit.ok) return { ...fit, countedKobo: amount, overpaidKobo: 0 };
+  if (!Number.isSafeInteger(amount) || amount <= 0) return fit;
+  const totals = partTotals(dueKobo, parts);
+  const room = totals.remainingKobo + totals.replaceableKobo;
+  if (room <= 0) return fit;
+  if (amount - room > OVERPAY_CAP_KOBO) {
+    return { ok: false, reason: `That's more than ${naira(OVERPAY_CAP_KOBO)} over the ${naira(room)} still to pay. Check the amount.` };
+  }
+  const whole = fitPart(dueKobo, parts, room, true);
+  return whole.ok ? { ok: true, replace: whole.replace, countedKobo: room, overpaidKobo: amount - room } : whole;
+}
+
 const naira = (kobo: number) => `₦${(kobo / 100).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** The CRM's names for payment methods (a card is "POS"). */
@@ -143,10 +172,11 @@ export function salePaymentType(payments: Array<{ method?: string }>) {
 
 /** Receipt and sale payments: the parts that count (confirmed, or under review on a provisional receipt), then any credit. */
 export function receiptPayments(parts: PaymentPart[], creditKobo: number) {
-  const payments: Array<{ method: string; amount: number; reference?: string; status?: 'under_review'; partId?: string }> = parts
+  const payments: Array<{ method: string; amount: number; reference?: string; status?: 'under_review'; overpaid?: number; partId?: string }> = parts
     .filter(p => p.status === 'confirmed' || p.status === 'under_review')
     .map(p => ({ method: p.method, amount: p.amount_kobo, ...(p.reference ? { reference: p.reference } : {}),
-      ...(p.status === 'under_review' ? { status: 'under_review' as const } : {}), partId: p.id }));
+      ...(p.status === 'under_review' ? { status: 'under_review' as const } : {}),
+      ...(p.overpaid_kobo ? { overpaid: p.overpaid_kobo } : {}), partId: p.id }));
   if (creditKobo > 0) payments.push({ method: 'Credit', amount: creditKobo });
   return payments;
 }
@@ -155,5 +185,6 @@ export function receiptPayments(parts: PaymentPart[], creditKobo: number) {
 export function partsView(parts: PaymentPart[]) {
   return parts.map(p => ({ id: p.id, clientPartId: p.client_part_id ?? null, method: p.method, channel: p.channel, amountKobo: p.amount_kobo,
     status: p.status, reference: p.reference ?? null, attemptId: p.attempt_id ?? null, reviewSubmissionId: p.review_submission_id ?? null,
-    confirmedAt: p.confirmed_at ?? null, confirmedByName: p.confirmed_by_name ?? null, note: p.note ?? null }));
+    confirmedAt: p.confirmed_at ?? null, confirmedByName: p.confirmed_by_name ?? null, note: p.note ?? null,
+    overpaidKobo: p.overpaid_kobo ?? 0 }));
 }

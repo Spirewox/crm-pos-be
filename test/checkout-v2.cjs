@@ -550,8 +550,9 @@ describe('customer checkout and payment recovery', () => {
       assert.equal((await manual(row, { actualMethod: 'Transfer' })).status, 400);
       assert.equal((await manual(row, { actualMethod: 'Card' })).status, 400);
       assert.equal((await review(row, { reference: '' })).status, 400);
-      // Split payments: a part may be smaller than the total, never more than what's still to pay.
-      assert.equal((await review(row, { amountKobo: String(row.dueKobo + 1) })).status, 400);
+      // Split payments: a part may be smaller than the total. A transfer/card may be up to ₦1,000 over what's still to pay
+      // (recorded as overpaid, specs/pos-overpayment.md), never more.
+      assert.equal((await review(row, { amountKobo: String(row.dueKobo + 100_001) })).status, 400);
       assert.equal((await review(row, { method: 'Cash' })).status, 400);
       assert.equal((await review(row, { reference: '' }, { bytes: Buffer.from('not an image') })).status, 400);
       // No storage configured here: a photo is refused before anything changes.

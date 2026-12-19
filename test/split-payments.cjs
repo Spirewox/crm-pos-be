@@ -241,6 +241,87 @@ describe('split payments', () => {
     assert.equal(await db.db.collection('pos_cash_to_give_back').countDocuments(), 1);
   });
 
+  describe('transfer and card overpayment (specs/pos-overpayment.md)', () => {
+    const records = () => db.db.collection('pos_cash_to_give_back').find().sort({ created_at: 1 }).toArray();
+
+    it('accepts a transfer over what is still to pay, counts only what is owed and lists the extra once approved', async () => {
+      const row = await create('overpaid');
+      await cash(row, 6000);
+      // ₦140 still to pay; the customer sent a round ₦150.
+      const sent = await review(row, 15000, { method: 'Card', reference: 'POS-9' });
+      assert.equal(sent.status, 201, JSON.stringify(sent.data));
+      assert.equal(sent.data.status, 'payment_review');
+      assert.equal(sent.data.dueKobo, 20000, 'the sale is not made bigger');
+      assert.equal(sent.data.remainingKobo, 0);
+      assert.equal(sent.data.heldKobo, 14000, 'only what was owed counts');
+      const part = sent.data.parts.find(p => p.channel === 'review');
+      assert.deepEqual([part.amountKobo, part.overpaidKobo], [14000, 1000]);
+      assert.deepEqual([sent.data.paymentReview.submissions[0].amountKobo, sent.data.paymentReview.submissions[0].overpaidKobo], [14000, 1000]);
+      assert.deepEqual(sent.data.receipt.payments.map(p => [p.method, p.amount, p.overpaid ?? null]), [['Cash', 6000, null], ['Card', 14000, 1000]]);
+      const event = await db.db.collection('crm_event_outbox').findOne({ type: 'pos.payment_review.submitted.v1', 'payload.checkout_id': row.id });
+      assert.deepEqual([event.payload.amount_kobo, event.payload.overpaid_kobo], [14000, 1000]);
+      assert.equal((await records()).length, 0, 'nothing to give back before approval');
+
+      assert.equal(await decide(row.id, 'approve'), 1);
+      assert.equal((await get(row.id)).status, 'completed');
+      const record = await sale('overpaid');
+      assert.equal(record.payment_type, 'Mixed', 'payment_type is unchanged by the overpayment');
+      assert.equal(record.amount_paid, 200);
+      assert.deepEqual(record.payments.map(p => [p.method, p.amount]), [['Cash', 60], ['POS', 140]]);
+      const [extra] = await records();
+      assert.equal(extra.origin, 'overpaid');
+      assert.equal(extra.amount_kobo, 1000);
+      assert.equal(extra.status, 'open');
+      assert.equal(extra.customer_name, 'Buyer');
+      assert.equal(extra.approved_by_name, 'Reviewer');
+      assert.deepEqual(extra.parts.map(p => [p.method, p.amount_kobo, p.sent_kobo, p.reference]), [['Card', 1000, 15000, 'POS-9']]);
+      // The till's transaction row shows no money to give back for a completed sale.
+      assert.equal(await db.model('Sale').countDocuments(), 1);
+    });
+
+    it('refuses more than ₦1,000 over, and any amount once nothing is left', async () => {
+      const row = await create('overpaid-cap');
+      await cash(row, 6000);
+      const refused = await review(row, 14000 + 100001);
+      assert.equal(refused.status, 400);
+      assert.match(refused.data.message, /more than ₦1,000\.00 over the ₦140\.00 still to pay/);
+      assert.equal((await review(row, 14000 + 100000, { n: 2 })).status, 201, 'exactly ₦1,000 over is fine');
+      assert.equal((await review(row, 500, { n: 3 })).status, 400, 'nothing is left to pay');
+      // Cash keeps its rule: no part over what is left (the cashier gives change instead).
+      const other = await create('overpaid-cash');
+      assert.equal((await cash(other, 20001)).status, 400);
+    });
+
+    it('drops the overpayment with a rejected part', async () => {
+      const row = await create('overpaid-reject');
+      await cash(row, 6000);
+      await review(row, 14500);
+      assert.equal(await decide(row.id, 'reject', 'No transfer found'), 1);
+      const rejected = await get(row.id);
+      assert.equal(rejected.remainingKobo, 14000);
+      assert.equal((await records()).length, 0);
+    });
+
+    it('gives the overpayment back with the rest, in one record, when the sale is cancelled', async () => {
+      const row = await create('overpaid-cancel');
+      await cash(row, 6000);
+      const first = await review(row, 4000, { n: 'a' });
+      const second = await review(row, 11000, { n: 'b' });
+      assert.equal(second.status, 201, JSON.stringify(second.data));
+      const overpaidSubmission = second.data.paymentReview.submissions.find(s => s.overpaidKobo === 1000);
+      assert.ok(overpaidSubmission && first.status === 201);
+      assert.equal(await decide(row.id, 'approve', 'Seen', overpaidSubmission.id), 1);
+      assert.equal((await get(row.id)).status, 'payment_review', 'the other part is still with the reviewers');
+      assert.deepEqual((await records()).map(r => [r.origin, r.amount_kobo]), [['overpaid', 1000]]);
+      assert.equal(await decide(row.id, 'cancel', 'Customer brought the goods back'), 1);
+      const all = await records();
+      assert.equal(all.length, 1);
+      assert.equal(all[0].origin, 'cancelled');
+      assert.equal(all[0].amount_kobo, 6000 + 11000, 'everything taken goes back, the overpayment included');
+      assert.deepEqual(all[0].parts.map(p => [p.method, p.amount_kobo]), [['Cash', 6000], ['Transfer', 11000]]);
+    });
+  });
+
   it('lets a reviewer approve a part while the cashier is still collecting, and stops the cashier cancelling', async () => {
     const row = await create('review-first');
     const sent = await review(row, 5000);

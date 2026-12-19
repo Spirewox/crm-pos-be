@@ -1,4 +1,4 @@
-import { allParts, fitPart, partTotals, receiptPayments, salePaymentType, storedParts, type PaymentPart } from './payment-parts';
+import { allParts, fitPart, fitReviewPart, OVERPAY_CAP_KOBO, partTotals, partsView, receiptPayments, salePaymentType, storedParts, type PaymentPart } from './payment-parts';
 
 const part = (over: Partial<PaymentPart>): PaymentPart => ({ id: Math.random().toString(36), method: 'Cash', channel: 'manual', amount_kobo: 0, status: 'confirmed', ...over });
 
@@ -57,5 +57,42 @@ describe('split payment parts', () => {
       part({ method: 'Transfer', channel: 'review', amount_kobo: 2000, status: 'rejected' })];
     expect(receiptPayments(parts, 5000).map(({ partId: _, ...p }) => p)).toEqual([
       { method: 'Cash', amount: 3000 }, { method: 'Card', amount: 2000, reference: 'R1', status: 'under_review' }, { method: 'Credit', amount: 5000 }]);
+  });
+});
+
+describe('transfer and card overpayment (specs/pos-overpayment.md)', () => {
+  it('accepts a review part over what is still to pay, counting only what is owed', () => {
+    // Mrs Atilola: ₦14,666.65 sale, ₦1,700 cash, ₦13,000 sent by transfer.
+    const parts = [part({ amount_kobo: 170000 })];
+    expect(fitReviewPart(1466665, parts, 1300000)).toEqual({ ok: true, replace: [], countedKobo: 1296665, overpaidKobo: 3335 });
+  });
+
+  it('is just a normal part when the amount fits', () => {
+    expect(fitReviewPart(10000, [part({ amount_kobo: 6000 })], 4000)).toEqual({ ok: true, replace: [], countedKobo: 4000, overpaidKobo: 0 });
+  });
+
+  it(`refuses more than ${OVERPAY_CAP_KOBO / 100} naira over`, () => {
+    const parts = [part({ amount_kobo: 6000 })];
+    expect(fitReviewPart(10000, parts, 4000 + OVERPAY_CAP_KOBO)).toMatchObject({ ok: true, countedKobo: 4000, overpaidKobo: OVERPAY_CAP_KOBO });
+    expect(fitReviewPart(10000, parts, 4001 + OVERPAY_CAP_KOBO)).toMatchObject({ ok: false, reason: expect.stringContaining('₦1,000.00 over') });
+  });
+
+  it('refuses any amount when nothing is left to pay, and nothing at all', () => {
+    expect(fitReviewPart(10000, [part({ amount_kobo: 10000 })], 500)).toEqual({ ok: false, reason: 'Nothing is left to pay on this sale' });
+    expect(fitReviewPart(10000, [], 0)).toEqual({ ok: false, reason: 'Enter an amount greater than zero' });
+  });
+
+  it('takes over every live Moniepoint request before counting money as overpaid', () => {
+    const parts = [part({ amount_kobo: 2000 }),
+      part({ channel: 'moniepoint', method: 'Transfer', status: 'pending', amount_kobo: 3000, attempt_id: 'old' }),
+      part({ channel: 'moniepoint', method: 'Transfer', status: 'pending', amount_kobo: 5000, attempt_id: 'new' })];
+    expect(fitReviewPart(10000, parts, 8500)).toEqual({ ok: true, replace: ['new', 'old'], countedKobo: 8000, overpaidKobo: 500 });
+  });
+
+  it('shows the overpaid amount on the part and on the receipt line', () => {
+    const overpaid = part({ method: 'Transfer', channel: 'review', amount_kobo: 4000, overpaid_kobo: 500, status: 'under_review' });
+    expect(partsView([overpaid])[0]).toMatchObject({ amountKobo: 4000, overpaidKobo: 500 });
+    expect(receiptPayments([overpaid], 0)[0]).toMatchObject({ amount: 4000, overpaid: 500 });
+    expect(receiptPayments([part({ amount_kobo: 4000 })], 0)[0]).not.toHaveProperty('overpaid');
   });
 });

@@ -288,7 +288,7 @@ export class TransactionsService {
         : cancelSubmission ? { byName: cancelSubmission.decided_by_name ?? null, reason: cancelSubmission.decision_reason ?? null }
           : { byName: row.cancelled_by_name ?? null, reason: null };
     const giveBack = row.status === 'cancelled'
-      ? await this.db.db!.collection(CASH_TO_GIVE_BACK).findOne({ checkout: row._id, status: 'open' }, { projection: { amount_kobo: 1 } })
+      ? await this.db.db!.collection(CASH_TO_GIVE_BACK).findOne({ checkout: row._id, origin: { $ne: 'overpaid' }, status: 'open' }, { projection: { amount_kobo: 1 } })
       : null;
     return {
       dueKobo: row.due_kobo ?? row.total_kobo ?? 0,

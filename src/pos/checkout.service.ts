@@ -15,7 +15,7 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 import { checkReceiptPhoto, receiptPhotoKey, storeReceiptPhoto, type UploadedPhoto } from './payment-review-photo';
 import { safeMessage } from './payment-trace';
-import { allParts, fitPart, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
+import { allParts, fitPart, fitReviewPart, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
 import { naira, type OfflinePayments, type OfflineReviewPayment } from './offline-sale';
 
 /** Offline mode phase 4: an offline sale's payments and who made it, for its payment-review checkout. */
@@ -79,7 +79,7 @@ const reviewView = (review: any) => review ? {
   state: review.state, error: review.error || null,
   submissions: (review.submissions || []).map((s: any) => ({ id: s.id, method: s.method, amountKobo: s.amount_kobo,
     reference: s.reference || null, note: s.note || null, hasPhoto: Boolean(s.photo_key), submittedAt: s.submitted_at,
-    submittedByName: s.submitted_by_name || null, decision: s.decision || null, decisionReason: s.decision_reason || null,
+    submittedByName: s.submitted_by_name || null, overpaidKobo: s.overpaid_kobo ?? 0, decision: s.decision || null, decisionReason: s.decision_reason || null,
     decidedAt: s.decided_at || null, decidedByName: s.decided_by_name || null, partId: s.part_id || null })),
 } : null;
 
@@ -1061,9 +1061,10 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const canSubmit = async (row: any) => {
       if (!collecting(row)) throw new ConflictException('This checkout cannot be sent for review');
       // Split payments: this part only, no more than what's still to pay (it may take over a live Moniepoint request).
-      const fit = fitPart(row.due_kobo, (await this.parts(row)).parts, amount, true);
+      // A round figure a little over is accepted; only what's owed counts (specs/pos-overpayment.md).
+      const fit = fitReviewPart(row.due_kobo, (await this.parts(row)).parts, amount);
       if (!fit.ok) throw new BadRequestException(fit.reason);
-      return fit.replace;
+      return fit;
     };
     await canSubmit(checkout);
     const { staff } = await this.actor(user, checkout);
@@ -1074,16 +1075,17 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     await this.atomic(async () => {
       const row = await this.lock(id);
       if (known(row)) return;
-      const replace = await canSubmit(row);
+      const { replace, countedKobo, overpaidKobo } = await canSubmit(row);
+      const overpaid = overpaidKobo > 0 ? { overpaid_kobo: overpaidKobo } : {};
       const now = new Date();
       const parts = this.ensureParts(row);
       const review = row.payment_review || { submissions: [], opened_at: now };
       // Sent again after a rejection (a second part of a split sale is not a resubmission).
       const resubmission = review.state === 'rejected';
-      const part: PaymentPart = { id: partId(), client_part_id: clientId, method: method as PartMethod, channel: 'review', amount_kobo: amount,
-        status: 'under_review', reference: reference || undefined, review_submission_id: submissionId };
+      const part: PaymentPart = { id: partId(), client_part_id: clientId, method: method as PartMethod, channel: 'review', amount_kobo: countedKobo,
+        status: 'under_review', reference: reference || undefined, review_submission_id: submissionId, ...overpaid };
       parts.push(part);
-      review.submissions.push({ id: submissionId, client_submission_id: clientId, method, amount_kobo: amount,
+      review.submissions.push({ id: submissionId, client_submission_id: clientId, method, amount_kobo: countedKobo, ...overpaid,
         reference: reference || undefined, note: note || undefined, photo_key: photoKey, photo_type: photoType,
         submitted_by: new Types.ObjectId(user.sub), submitted_by_name: staff.full_name, submitted_at: now, part_id: part.id });
       review.state = 'waiting'; review.updated_at = now; delete review.decision; delete review.error;
@@ -1096,7 +1098,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         eventId: randomUUID(), type: 'pos.payment_review.submitted.v1', status: 'pending', generation: 0, attempts: 0,
         occurredAt: now, nextDispatchAt: now, dedupeKey: `pos-payment-review:${row._id}:${submissionId}`,
         payload: { checkout_id: String(row._id), submission_id: submissionId, hub: String(row.hub), client_sale_id: row.client_sale_id,
-          customer_name: row.customer_name, cashier_name: row.cashier_name, submitted_by: user.sub, method, amount_kobo: amount,
+          customer_name: row.customer_name, cashier_name: row.cashier_name, submitted_by: user.sub, method, amount_kobo: countedKobo, overpaid_kobo: overpaidKobo,
           has_photo: Boolean(photoKey), has_reference: Boolean(reference), resubmission },
       }, { session: this.session() });
     });
@@ -1141,15 +1143,38 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     const taken = parts.filter(p => p.status === 'confirmed');
     if (!taken.length) return;
     const now = new Date();
-    await this.db.db!.collection(CASH_TO_GIVE_BACK).updateOne({ checkout: row._id }, { $setOnInsert: {
-      checkout: row._id, hub: row.hub, client_sale_id: row.client_sale_id, kind: row.kind,
+    const records = this.db.db!.collection(CASH_TO_GIVE_BACK);
+    // An overpayment still open goes back with the rest, in this one record; one already dealt with stays as it is.
+    const overpaid = await records.findOneAndDelete({ checkout: row._id, origin: 'overpaid', status: 'open' }, { session: this.session() });
+    const sent = (p: PaymentPart) => p.amount_kobo + (overpaid ? p.overpaid_kobo ?? 0 : 0);
+    await records.updateOne({ checkout: row._id, origin: { $ne: 'overpaid' } }, { $setOnInsert: {
+      checkout: row._id, origin: 'cancelled', hub: row.hub, client_sale_id: row.client_sale_id, kind: row.kind,
       customer: row.customer, customer_name: row.customer_name, cashier: row.cashier, cashier_name: row.cashier_name,
-      total_kobo: row.total_kobo, amount_kobo: taken.reduce((sum, p) => sum + p.amount_kobo, 0),
-      parts: taken.map(p => ({ method: p.method, channel: p.channel, amount_kobo: p.amount_kobo, reference: p.reference ?? null,
+      total_kobo: row.total_kobo, amount_kobo: taken.reduce((sum, p) => sum + sent(p), 0),
+      parts: taken.map(p => ({ method: p.method, channel: p.channel, amount_kobo: sent(p), reference: p.reference ?? null,
         confirmed_at: p.confirmed_at ?? null, confirmed_by_name: p.confirmed_by_name ?? null })),
       cancelled_by: decision.by ?? null, cancelled_by_name: decision.by_name ?? null, reason: decision.reason ?? null,
       status: 'open', created_at: now, updated_at: now,
     } }, { upsert: true, session: this.session() });
+  }
+
+  /**
+   * A reviewer approved a transfer or card part the customer overpaid (specs/pos-overpayment.md). The sale
+   * counts only what was owed; the extra is listed on "money to give back" with origin 'overpaid', where the
+   * CRM marks it given back or kept for the customer. One record per checkout, adding up its overpaid parts.
+   */
+  private async listOverpaid(row: any, part: PaymentPart, decision: any) {
+    if (!part.overpaid_kobo) return;
+    const now = new Date();
+    await this.db.db!.collection(CASH_TO_GIVE_BACK).updateOne({ checkout: row._id, origin: 'overpaid' }, {
+      $setOnInsert: { checkout: row._id, origin: 'overpaid', hub: row.hub, client_sale_id: row.client_sale_id, kind: row.kind,
+        customer: row.customer ?? null, customer_name: row.customer_name ?? null, cashier: row.cashier, cashier_name: row.cashier_name,
+        total_kobo: row.total_kobo, approved_by: decision.by ?? null, approved_by_name: decision.by_name ?? null, status: 'open', created_at: now },
+      $inc: { amount_kobo: part.overpaid_kobo },
+      $push: { parts: { method: part.method, channel: part.channel, amount_kobo: part.overpaid_kobo, sent_kobo: part.amount_kobo + part.overpaid_kobo,
+        reference: part.reference ?? null, confirmed_at: now, confirmed_by_name: decision.by_name ?? null } } as any,
+      $set: { updated_at: now },
+    }, { upsert: true, session: this.session() });
   }
 
   private session() {
@@ -1186,6 +1211,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
               reason, externalReference: submission.reference || '',
               amountKobo: submission.amount_kobo, at: now, reviewSubmissionId: submission.id };
             if (part) Object.assign(part, { status: 'confirmed', account: 'Payment review', reason, confirmed_at: now, confirmed_by: decision.by, confirmed_by_name: decision.by_name });
+            if (part) await this.listOverpaid(row, part, decision);
             delete review.decision; delete review.error; review.state = 'waiting';
             // Completes the sale once this was the last part; otherwise the rest is still being collected or reviewed.
             await this.settle(row, 'review');
