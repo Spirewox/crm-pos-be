@@ -17,6 +17,7 @@ import { checkReceiptPhoto, receiptPhotoKey, storeReceiptPhoto, type UploadedPho
 import { safeMessage } from './payment-trace';
 import { allParts, fitPart, fitReviewPart, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
 import { naira, type OfflinePayments, type OfflineReviewPayment } from './offline-sale';
+import { lineKobo, toKobo } from './money';
 
 /** Offline mode phase 4: an offline sale's payments and who made it, for its payment-review checkout. */
 export type OfflineReviewInput = { cashier: { _id: unknown; full_name?: string }; recordedAt: Date; totalKobo: number; cashKobo: number;
@@ -50,7 +51,7 @@ const money = (value: unknown) => {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new BadRequestException('Amount must be a non-negative integer in kobo');
   return value;
 };
-const kobo = (value: unknown) => Math.round(Number(value || 0) * 100);
+const kobo = (value: unknown) => toKobo(value);
 const creditStatus = (balance: number, due: Date) => balance === 0 ? 'Clear' : new Date(due).getTime() < Date.now() ? 'Overdue' : 'Pending';
 
 // Payment review (docs/payment-review.md): card, transfer and other payments are checked in the CRM.
@@ -1028,7 +1029,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       kind: row.kind, paymentMode: row.mode, creditBalanceKobo: row.credit_kobo, dueDate: row.due_date, creditId: row.credit ? String(row.credit) : undefined,
       lines: snap ? snap.lines.map((line: any) => ({ productId: String(line.product._id), name: line.name, sku: line.product.sku,
         unit: line.saleUnit, saleUnit: line.saleUnit, qty: line.quantity, unitPrice: line.unitPriceKobo, discount: line.discountKobo,
-        lineTotal: Math.round(line.unitPriceKobo * line.quantity) - line.discountKobo, batchNumber: line.batchNumber,
+        lineTotal: lineKobo(line.unitPriceKobo, line.quantity) - line.discountKobo, batchNumber: line.batchNumber,
         saleWeightKg: line.saleWeightKg })) : [],
       subtotal: snap?.subtotal ?? row.total_kobo, discount: snap?.discount || 0, tax: snap?.tax || 0,
       taxRatePct: snap?.taxRatePct, taxInclusive: snap?.taxInclusive, total: row.total_kobo, payments, change: 0, status, createdAt: row.createdAt || new Date(), syncState: 'synced',

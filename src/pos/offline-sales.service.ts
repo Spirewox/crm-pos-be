@@ -11,6 +11,7 @@ import {
   type OfflineCheck, type OfflinePayments,
 } from './offline-sale';
 import { saleMethod, salePaymentType } from './payment-parts';
+import { lineKobo, roundKobo, toKobo } from './money';
 
 /** The till's tax settings (pos.service mapLocation): VAT 7.5%, included in prices. */
 const TAX_RATE_PCT = 7.5;
@@ -273,9 +274,9 @@ export class OfflineSalesService {
       const name = product.name;
       snapshotLines.push({ product: { _id: product._id, sku: (product as any).sku }, name, saleUnit: line.saleUnit, quantity: line.qty,
         unitPriceKobo: line.unitPriceKobo, discountKobo: line.discountKobo, ...(line.saleWeightKg ? { saleWeightKg: line.saleWeightKg } : {}) });
-      const serverPrice = Math.round((Number(line.saleUnit === 'Carton' ? product.carton_price : product.base_selling_price) || 0) * 100);
+      const serverPrice = toKobo(line.saleUnit === 'Carton' ? product.carton_price : product.base_selling_price);
       priceLines.push({ name, saleUnit: line.saleUnit || product.unit_of_measure || 'unit', tillUnitPriceKobo: line.unitPriceKobo, serverUnitPriceKobo: serverPrice });
-      lineDiscounts.push({ name, grossKobo: line.unitPriceKobo * line.qty, discountKobo: line.discountKobo });
+      lineDiscounts.push({ name, grossKobo: lineKobo(line.unitPriceKobo, line.qty), discountKobo: line.discountKobo });
       const used = takenByBatch.get(line.productId) || {};
       const batches = (await this.pos.openBatches(product)).map((batch) => ({
         id: batch.batchNumber, batchNumber: batch.batchNumber, date: batch.date, createdAt: batch.createdAt,
@@ -288,7 +289,7 @@ export class OfflineSalesService {
       total.quantity += stockQuantity; stockByProduct.set(line.productId, total);
       const parts: Array<{ quantity: number; batchNumber?: string; unitCostKobo: number }> = allocations.map((a) => ({ quantity: a.quantity, batchNumber: a.batch_number, unitCostKobo: a.unit_cost }));
       if (shortfall > 0) {
-        parts.push({ quantity: shortfall, unitCostKobo: Math.round((Number(product.avg_unit_cost) || 0) * 100) });
+        parts.push({ quantity: shortfall, unitCostKobo: toKobo(product.avg_unit_cost) });
         const short = shortByProduct.get(line.productId) || { product, quantity: 0 };
         short.quantity += shortfall; shortByProduct.set(line.productId, short);
       }
@@ -296,7 +297,7 @@ export class OfflineSalesService {
       let assigned = 0;
       parts.forEach((part, index) => {
         const share = part.quantity / stockQuantity;
-        const discount = index === parts.length - 1 ? line.discountKobo - assigned : Math.round(line.discountKobo * share);
+        const discount = index === parts.length - 1 ? line.discountKobo - assigned : roundKobo(line.discountKobo * share);
         assigned += discount;
         const quantity = line.qty * share;
         items.push({
@@ -306,7 +307,7 @@ export class OfflineSalesService {
         });
         profit += (line.unitPriceKobo * quantity - discount) / 100 - (part.unitCostKobo / 100) * part.quantity;
       });
-      const perStockKobo = line.saleUnit === 'Carton' && stockQuantity > 0 ? Math.round((line.unitPriceKobo * line.qty) / stockQuantity) : line.unitPriceKobo;
+      const perStockKobo = line.saleUnit === 'Carton' && stockQuantity > 0 ? roundKobo((line.unitPriceKobo * line.qty) / stockQuantity) : line.unitPriceKobo;
       for (const allocation of allocations) deductions.push({ product, allocation, unitPriceNaira: perStockKobo / 100 });
     }
 

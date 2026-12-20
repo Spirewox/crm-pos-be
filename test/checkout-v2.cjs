@@ -1097,4 +1097,20 @@ describe('customer checkout and payment recovery', () => {
     assert.equal((await webhook(payment)).status, 201); await service.tick();
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
+  // 1.1 kg x N3,800 is 418000.00000000006 kobo in float maths; the checkout was refused as not a whole kobo (live, 20 Dec 2026).
+  it('prices a kg quantity to the whole kobo, so the checkout and its transfer review go through', async () => {
+    const shawa = new Types.ObjectId();
+    await db.model('Product').create({ _id: shawa, name: 'Shawa', sku: 'SHAWA', unit_of_measure: 'Kg', current_stock: 10, base_selling_price: 3800, hub });
+    await db.transaction(async () => { await db.model('StockLog').create({ item: shawa, type: 'PURCHASE', quantity: 10, unit_price: 3800, unit_cost: 2700, batch_number: '007', date: new Date() }); });
+    const lines = [{ productId: String(shawa), qty: 1.1, saleUnit: 'Kg', discount: 0 }];
+    const quote = await api('/sales/quote', { hubId: String(hub), deviceId: 'till-1', lines, orderDiscount: 0 });
+    assert.equal(quote.status, 201, JSON.stringify(quote.data)); assert.equal(quote.data.total, 418_000);
+    const row = await create('shawa-1-1kg', { lines });
+    assert.equal(row.totalKobo, 418_000); assert.equal(row.dueKobo, 418_000);
+    const sent = await review(row, { amountKobo: '418000' });
+    assert.equal(sent.status, 201, JSON.stringify(sent.data));
+    assert.equal(await decide(row.id, 'approve'), 1);
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'shawa-1-1kg' }).lean();
+    assert.equal(sale.amount, 4180);
+  });
 });

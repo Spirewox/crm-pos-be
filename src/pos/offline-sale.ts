@@ -1,3 +1,5 @@
+import { roundKobo } from './money';
+
 /**
  * Offline cash sales (offline mode phase 3, specs/pos-offline-phase-3-offline-cash-sales.md):
  * the checks the server runs on a sale a till made with the network down. None of them refuses
@@ -145,7 +147,9 @@ export function offlineTotals(lines: Array<{ unitPriceKobo: number; qty: number;
   const rate = taxRatePct / 100;
   const tax = rate > 0 && taxInclusive ? Math.round(net - net / (1 + rate)) : Math.round(net * rate);
   const total = taxInclusive || rate <= 0 ? net : net + tax;
-  return { subtotal, discount: lineDiscount + orderDiscountKobo, afterLines, tax, total: Math.round(total) };
+  // The total is rounded once at the end, as the till adds it up offline (crm-pos-mobile lib/offline-sale.ts),
+  // so the two agree; the subtotal is rounded to whole kobo for display.
+  return { subtotal: roundKobo(subtotal), discount: lineDiscount + orderDiscountKobo, afterLines, tax, total: roundKobo(total) };
 }
 
 /**

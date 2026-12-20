@@ -17,6 +17,7 @@ import Redis from 'ioredis';
 import * as bcrypt from 'bcryptjs';
 import { isDeviceToken, type PosDeviceJwtPayload, type PosJwtPayload, type PosOutboxActor } from './pos-auth';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
+import { lineKobo, roundKobo, toKobo } from './money';
 
 const POS_ROLES = new Set(['cashier', 'hub_manager']);
 const PIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
@@ -195,7 +196,7 @@ const POS_TAX_INCLUSIVE = true;
 const POS_MAX_DISCOUNT_PCT = 50;
 
 function nairaToKobo(naira: number) {
-  return Math.round((Number(naira) || 0) * 100);
+  return toKobo(naira);
 }
 
 function isCartonUnit(unit?: string) {
@@ -1040,7 +1041,8 @@ export class PosService implements OnModuleDestroy {
       usedStock.set(String(product._id), already + stockQuantity);
       for (const allocation of allocations) usedBatches[allocation.batch_number] = (usedBatches[allocation.batch_number] || 0) + allocation.quantity;
       usedByBatch.set(String(product._id), usedBatches);
-      const gross = unitPriceKobo * qty;
+      // Whole kobo per line: 1.1 kg x N3,800 is 418000.00000000006 kobo in float maths (money.ts).
+      const gross = lineKobo(unitPriceKobo, qty);
       const discountKobo = Math.max(0, Math.round(Number(line.discount) || 0));
       const cap = Math.round(gross * (POS_MAX_DISCOUNT_PCT / 100));
       if (discountKobo > cap) {
@@ -1051,7 +1053,7 @@ export class PosService implements OnModuleDestroy {
       let assignedDiscount = 0;
       for (let index = 0; index < allocations.length; index++) {
         const allocation = allocations[index];
-        const allocatedDiscount = index === allocations.length - 1 ? discountKobo - assignedDiscount : Math.round(discountKobo * allocation.quantity / stockQuantity);
+        const allocatedDiscount = index === allocations.length - 1 ? discountKobo - assignedDiscount : roundKobo(discountKobo * allocation.quantity / stockQuantity);
         assignedDiscount += allocatedDiscount;
         priced.push({
           product,
@@ -1469,7 +1471,7 @@ export class PosService implements OnModuleDestroy {
 
     for (const line of priced.lines) {
       const perStockKobo = line.saleUnit === 'Carton' && line.stockQuantity > 0
-        ? Math.round((line.unitPriceKobo * line.quantity) / line.stockQuantity)
+        ? roundKobo((line.unitPriceKobo * line.quantity) / line.stockQuantity)
         : line.unitPriceKobo;
       await this.deductProductStock(
         line.product,

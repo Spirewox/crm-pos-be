@@ -8,8 +8,9 @@ import { Connection, Model, Types } from 'mongoose';
 import { CASH_TO_GIVE_BACK, CheckoutService } from './checkout.service';
 import { storedParts } from './payment-parts';
 import { PosJwtPayload } from './pos-auth';
+import { lineKobo, toKobo } from './money';
 
-const cents = (value: any) => Math.round(Number(value || 0) * 100);
+const cents = (value: any) => toKobo(value);
 const escape = (text: string) =>
   Array.from(text, (character) =>
     '\\^$.*+?()[]{}|'.includes(character) ? '\\' + character : character,
@@ -385,7 +386,7 @@ export class TransactionsService {
             unitPrice: line.unitPriceKobo,
             discount: line.discountKobo,
             lineTotal:
-              Math.round(line.quantity * line.unitPriceKobo) -
+              lineKobo(line.unitPriceKobo, line.quantity) -
               line.discountKobo,
             saleWeightKg: line.saleWeightKg,
           })),
@@ -409,7 +410,7 @@ export class TransactionsService {
           saleUnit: line.sale_unit || line.unit,
           unitPrice: cents(line.unit_price),
           discount: 0,
-          lineTotal: Math.round(Number(line.quantity) * cents(line.unit_price)),
+          lineTotal: lineKobo(cents(line.unit_price), line.quantity),
           saleWeightKg:
             line.sale_weight_kg != null
               ? Number(line.sale_weight_kg)
