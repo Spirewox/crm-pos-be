@@ -3,7 +3,7 @@ import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Model, Types } from 'mongoose';
 import { randomUUID } from 'crypto';
 import { allocateFifoCapped, type FifoAllocation } from './fifo';
-import { PosService, type ProductDoc } from './pos.service';
+import { lineSaleUnit, PosService, type ProductDoc } from './pos.service';
 import { CheckoutService } from './checkout.service';
 import { isDeviceToken, type PosOutboxActor } from './pos-auth';
 import {
@@ -267,9 +267,10 @@ export class OfflineSalesService {
     const deductions: Array<{ product: ProductDoc; allocation: FifoAllocation; unitPriceNaira: number }> = [];
     const stockByProduct = new Map<string, { product: ProductDoc; quantity: number }>();
     let profit = 0;
-    for (const line of lines) {
-      const product = await this.model('Product').findById(line.productId).lean() as ProductDoc | null;
+    for (const sent of lines) {
+      const product = await this.model('Product').findById(sent.productId).lean() as ProductDoc | null;
       if (!product || String(product.hub) !== hubId) throw new ForbiddenException('A product on this sale is not stocked at this location');
+      const line = { ...sent, saleUnit: lineSaleUnit(product.unit_of_measure, sent.saleUnit) };
       const stockQuantity = this.stockQuantity(product, line);
       const name = product.name;
       snapshotLines.push({ product: { _id: product._id, sku: (product as any).sku }, name, saleUnit: line.saleUnit, quantity: line.qty,

@@ -1097,6 +1097,15 @@ describe('customer checkout and payment recovery', () => {
     assert.equal((await webhook(payment)).status, 201); await service.tick();
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
+  it('saves the unit the product has now, not an old one in the till\'s cart', async () => {
+    const row = await create('old-unit', { lines: [{ productId: String(product), qty: 2, saleUnit: 'Liters', discount: 0 }] });
+    const current = await create('current-unit');
+    assert.equal(row.totalKobo, current.totalKobo);
+    assert.equal((await manual(row)).status, 201);
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'old-unit' }).lean();
+    assert.deepEqual(sale.items.map(i => [i.unit, i.sale_unit]), sale.items.map(() => ['Units', 'Units']));
+    assert.equal(sale.items.reduce((sum, i) => sum + i.quantity, 0), 2);
+  });
   // 1.1 kg x N3,800 is 418000.00000000006 kobo in float maths; the checkout was refused as not a whole kobo (live, 20 Dec 2026).
   it('prices a kg quantity to the whole kobo, so the checkout and its transfer review go through', async () => {
     const shawa = new Types.ObjectId();

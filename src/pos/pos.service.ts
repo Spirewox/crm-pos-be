@@ -199,6 +199,16 @@ function nairaToKobo(naira: number) {
   return toKobo(naira);
 }
 
+/**
+ * The unit a sale line is saved in. Only a Carton product is sold in a unit the cashier picks; anything else is
+ * sold in the product's own unit, whatever name the till still holds (a cart or catalogue from before the CRM
+ * changed it, e.g. Liters to Units). "Carton" is kept as sent, because it also sets the price.
+ */
+export function lineSaleUnit(stockUnit: string | undefined, sent: string | undefined): string {
+  if (isCartonUnit(stockUnit) || sent === 'Carton') return sent || '';
+  return stockUnit || sent || 'Units';
+}
+
 function isCartonUnit(unit?: string) {
   return String(unit || '').trim().toLowerCase().startsWith('carton');
 }
@@ -999,9 +1009,7 @@ export class PosService implements OnModuleDestroy {
       if (product.is_active === false) throw new ConflictException('This product is archived.');
       const batches = await this.openBatches(product);
       const carton = isCartonUnit(product.unit_of_measure);
-      const saleUnit = carton
-        ? (line.saleUnit || line.sale_unit || '')
-        : (line.saleUnit || line.sale_unit || product.unit_of_measure || 'Units');
+      const saleUnit = lineSaleUnit(product.unit_of_measure, line.saleUnit || line.sale_unit);
       if (carton && saleUnit !== 'Carton' && saleUnit !== 'Kg') {
         throw new BadRequestException(`Select Carton or Kg for ${product.name}`);
       }

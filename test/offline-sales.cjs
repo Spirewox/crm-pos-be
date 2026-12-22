@@ -87,6 +87,21 @@ describe('POST /pos/offline-sales', () => {
     assert.equal(await review(row._id), null);
   });
 
+  // Palm Oil went from Liters to Units in the CRM (22 Dec 2026); a till that was offline still sends the old name.
+  it('saves the unit the product has now, not an old one the till still holds', async () => {
+    const body = sale({ lines: [
+      { productId: String(product), name: 'Rice', qty: 2, unitPrice: 10_000, discount: 0, saleUnit: 'Liters' },
+      { productId: String(carton), name: 'Panla', qty: 5, unitPrice: 150_000, discount: 0, saleUnit: 'Kg' },
+    ] });
+    const res = await api('/offline-sales', body);
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.deepEqual(res.data.data.flags, []);
+    const row = await db.model('Sale').findOne({ client_sale_id: body.id }).lean();
+    assert.deepEqual(row.items.map(i => [i.product_name, i.quantity, i.unit, i.sale_unit]), [['Rice', 2, 'Units', 'Units'], ['Panla', 5, 'Kg', 'Kg']]);
+    assert.equal(row.amount, 7_700);
+    assert.equal(await currentStock(), 3);
+  });
+
   it('returns the same sale when the till sends it again', async () => {
     const body = sale();
     const first = await api('/offline-sales', body), second = await api('/offline-sales', body);
