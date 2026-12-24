@@ -12,6 +12,7 @@ import {
 } from './offline-sale';
 import { saleMethod, salePaymentType } from './payment-parts';
 import { lineKobo, roundKobo, toKobo } from './money';
+import { quantityFromUnits, quantityUnits, savedQty } from './saved-qty';
 
 /** The till's tax settings (pos.service mapLocation): VAT 7.5%, included in prices. */
 const TAX_RATE_PCT = 7.5;
@@ -271,7 +272,8 @@ export class OfflineSalesService {
       const product = await this.model('Product').findById(sent.productId).lean() as ProductDoc | null;
       if (!product || String(product.hub) !== hubId) throw new ForbiddenException('A product on this sale is not stocked at this location');
       const line = { ...sent, saleUnit: lineSaleUnit(product.unit_of_measure, sent.saleUnit) };
-      const stockQuantity = this.stockQuantity(product, line);
+      // An offline sale is never refused, so an amount too small to store counts as the smallest one.
+      const stockQuantity = quantityFromUnits(Math.max(1, quantityUnits(this.stockQuantity(product, line), product.unit_of_measure)), product.unit_of_measure);
       const name = product.name;
       snapshotLines.push({ product: { _id: product._id, sku: (product as any).sku }, name, saleUnit: line.saleUnit, quantity: line.qty,
         unitPriceKobo: line.unitPriceKobo, discountKobo: line.discountKobo, ...(line.saleWeightKg ? { saleWeightKg: line.saleWeightKg } : {}) });
@@ -283,7 +285,7 @@ export class OfflineSalesService {
         id: batch.batchNumber, batchNumber: batch.batchNumber, date: batch.date, createdAt: batch.createdAt,
         quantityRemaining: Math.max(0, batch.quantityRemaining - (used[batch.batchNumber] || 0)), unitCost: batch.unitCost,
       }));
-      const { allocations, shortfall } = allocateFifoCapped(batches, stockQuantity);
+      const { allocations, shortfall } = allocateFifoCapped(batches, stockQuantity, product.unit_of_measure);
       for (const allocation of allocations) used[allocation.batch_number] = (used[allocation.batch_number] || 0) + allocation.quantity;
       takenByBatch.set(line.productId, used);
       const total = stockByProduct.get(line.productId) || { product, quantity: 0 };
@@ -372,7 +374,7 @@ export class OfflineSalesService {
       // Stock held for another till's open checkout can't be taken (the inventory guard refuses it);
       // the sale still records the full quantity and the shortfall check covers the rest.
       const take = reserved > 0 ? Math.min(quantity, Math.max(0, current - reserved)) : quantity;
-      await this.model('Product').updateOne({ _id: product._id }, { $set: { current_stock: Math.round((current - take) * 1e6) / 1e6, last_stock_update: now } });
+      await this.model('Product').updateOne({ _id: product._id }, { $set: { current_stock: savedQty(current - take, product.unit_of_measure), last_stock_update: now } });
     }
 
     if (checks.length) await this.openReview(sale, checks, hubId);

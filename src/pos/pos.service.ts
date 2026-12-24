@@ -18,6 +18,7 @@ import * as bcrypt from 'bcryptjs';
 import { isDeviceToken, type PosDeviceJwtPayload, type PosJwtPayload, type PosOutboxActor } from './pos-auth';
 import { PosPasskeyService, type TillAssertion } from './pos-passkey.service';
 import { lineKobo, roundKobo, toKobo } from './money';
+import { quantityFromUnits, quantityUnits, savedQty } from './saved-qty';
 
 const POS_ROLES = new Set(['cashier', 'hub_manager']);
 const PIN_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
@@ -972,7 +973,7 @@ export class PosService implements OnModuleDestroy {
       batchNumber: batch.batchNumber,
       date: batch.date,
       createdAt: batch.createdAt,
-      quantityRemaining: Math.max(0, batch.quantityRemaining - Number(product.reserved_batches?.[Buffer.from(batch.batchNumber).toString('hex')] || 0)),
+      quantityRemaining: Math.max(0, savedQty(batch.quantityRemaining - Number(product.reserved_batches?.[Buffer.from(batch.batchNumber).toString('hex')] || 0), product.unit_of_measure)),
       unitPrice: nairaToKobo(product.base_selling_price || 0),
       cartonPrice: nairaToKobo(product.carton_price || 0),
       cartonWeight: Number(product.carton_weight) || 0,
@@ -1038,13 +1039,15 @@ export class PosService implements OnModuleDestroy {
         stockQuantity = saleWeightKg / Number(product.carton_weight);
         lineSaleWeightKg = saleWeightKg;
       }
+      stockQuantity = savedQty(stockQuantity, product.unit_of_measure);
+      if (stockQuantity <= 0) throw new BadRequestException(`Quantity is too small to sell for ${product.name}`);
       const already = usedStock.get(String(product._id)) || 0;
       if (Number(product.current_stock || 0) - Number(product.reserved_stock || 0) - already + 1e-9 < stockQuantity) throw new BadRequestException('Insufficient available stock for ' + product.name);
       const usedBatches = usedByBatch.get(String(product._id)) || {};
       let allocations;
       try {
         allocations = allocateFifo(batches.map(batch => ({ id: batch.batchNumber, batchNumber: batch.batchNumber, date: batch.date, createdAt: batch.createdAt,
-          quantityRemaining: Math.max(0, batch.quantityRemaining - (usedBatches[batch.batchNumber] || 0)), unitCost: batch.unitCost })), stockQuantity);
+          quantityRemaining: Math.max(0, batch.quantityRemaining - (usedBatches[batch.batchNumber] || 0)), unitCost: batch.unitCost })), stockQuantity, {}, product.unit_of_measure);
       } catch { throw new BadRequestException('Insufficient available FIFO stock for ' + product.name); }
       usedStock.set(String(product._id), already + stockQuantity);
       for (const allocation of allocations) usedBatches[allocation.batch_number] = (usedBatches[allocation.batch_number] || 0) + allocation.quantity;
@@ -1146,9 +1149,16 @@ export class PosService implements OnModuleDestroy {
   ) {
     const batch = normalizeBatchNumber(batchNumber);
     if (!batch) throw new BadRequestException(`Select a batch for ${product.name}`);
-    const open = await this.openBatches(product);
+    // `product` is a copy from when the checkout was made, and its holds may since have been released or
+    // added. Only the product as it is now says what is held.
+    const fresh = await this.productModel.findById(product._id);
+    if (!fresh) throw new BadRequestException(`${product.name} is no longer in stock records`);
+    const uom = fresh.unit_of_measure;
+    // Checkouts made before holds were rounded still carry decimal noise.
+    qty = savedQty(qty, uom);
+    const open = await this.openBatches(fresh);
     const match = open.find((row) => row.batchNumber === batch);
-    if (!match || match.quantityRemaining < qty) {
+    if (!match || quantityUnits(match.quantityRemaining, uom) < quantityUnits(qty, uom)) {
       throw new BadRequestException(`Batch ${batch} does not have enough left for ${product.name}`);
     }
     await this.writeStockLog({
@@ -1163,8 +1173,7 @@ export class PosService implements OnModuleDestroy {
       notes: 'POS sale',
     });
     await this.syncSavedBatchBalances(product._id, batch, -qty);
-    const fresh = await this.productModel.findById(product._id);
-    const next = (Number(fresh?.current_stock) || 0) - qty;
+    const next = savedQty((Number(fresh.current_stock) || 0) - qty, uom);
     if (next < 0) throw new BadRequestException('Not enough available stock');
     await this.productModel.updateOne(
       { _id: product._id },
@@ -1188,7 +1197,7 @@ export class PosService implements OnModuleDestroy {
     // Assign the remaining balance to the newest receipt first: the oldest was consumed first.
     for (const row of [...rows].reverse()) {
       const next = Math.min(Math.max(0, Number(row.quantity) || 0), remaining);
-      remaining -= next;
+      remaining = Math.round((remaining - next) * 1000) / 1000;
       await this.stockLogModel.updateOne({ _id: row._id }, { $set: { quantity_remaining: next } });
     }
   }
@@ -1222,7 +1231,7 @@ export class PosService implements OnModuleDestroy {
     }
     for (const [id, quantity] of back) {
       const fresh = await this.productModel.findById(id).lean();
-      await this.productModel.updateOne({ _id: id }, { $set: { current_stock: Math.round(((Number(fresh?.current_stock) || 0) + quantity) * 1e6) / 1e6, last_stock_update: now } });
+      await this.productModel.updateOne({ _id: id }, { $set: { current_stock: savedQty((Number(fresh?.current_stock) || 0) + quantity, fresh?.unit_of_measure), last_stock_update: now } });
     }
     sale.status = 'Voided';
     sale.payment_under_review = undefined;
@@ -1351,9 +1360,10 @@ export class PosService implements OnModuleDestroy {
     for (const line of priced.lines) {
       const id = String(line.product._id);
       const a = allocations[id] ||= { quantity: 0, batches: {} };
-      a.quantity += line.stockQuantity;
+      const uom = line.product.unit_of_measure;
+      a.quantity = savedQty(a.quantity + line.stockQuantity, uom);
       const key = Buffer.from(line.batchNumber).toString('hex');
-      a.batches[key] = (a.batches[key] || 0) + line.stockQuantity;
+      a.batches[key] = savedQty((a.batches[key] || 0) + line.stockQuantity, uom);
     }
     for (const [id, allocation] of Object.entries(allocations)) {
       const product = await this.productModel.findById(id);
@@ -1366,9 +1376,11 @@ export class PosService implements OnModuleDestroy {
           throw new BadRequestException('Insufficient available batch stock for this payment');
         }
       }
-      const increments: Record<string, number> = { reserved_stock: allocation.quantity };
-      for (const [key, qty] of Object.entries(allocation.batches)) increments['reserved_batches.' + key] = qty;
-      await this.productModel.updateOne({ _id: product._id }, { $inc: increments });
+      // The product is locked (lockPaymentProducts), so the rounded totals can be set: $inc would bring decimal noise back.
+      const uom = product.unit_of_measure;
+      const holds: Record<string, number> = { reserved_stock: savedQty(Number(product.reserved_stock || 0) + allocation.quantity, uom) };
+      for (const [key, qty] of Object.entries(allocation.batches)) holds['reserved_batches.' + key] = savedQty(Number(product.reserved_batches?.[key] || 0) + qty, uom);
+      await this.productModel.updateOne({ _id: product._id }, { $set: holds });
     }
     return { snapshot: JSON.parse(JSON.stringify(priced)), allocations };
   }
@@ -1376,14 +1388,17 @@ export class PosService implements OnModuleDestroy {
   async releasePayment(allocations: Record<string, { quantity: number; batches: Record<string, number> }>) {
     for (const id of Object.keys(allocations).sort()) {
       const a = allocations[id];
-      const increments: Record<string, number> = { reserved_stock: -a.quantity };
-      const filter: Record<string, any> = { _id: new Types.ObjectId(id), reserved_stock: { $gte: a.quantity - 1e-8 } };
-      for (const [key, qty] of Object.entries(a.batches)) {
-        increments['reserved_batches.' + key] = -qty;
-        filter['reserved_batches.' + key] = { $gte: qty - 1e-8 };
-      }
-      const result = await this.productModel.updateOne(filter, { $inc: increments });
-      if (result.modifiedCount !== 1) throw new BadRequestException('Reservation mismatch; manager reconciliation is required');
+      const _id = new Types.ObjectId(id);
+      // Read and set in one transaction: if another sale changes the product in between, MongoDB refuses the write and it is retried.
+      const product = await this.productModel.findById(_id);
+      const uom = product?.unit_of_measure;
+      const left = (held: unknown, qty: number) => quantityUnits(held || 0, uom) - quantityUnits(qty, uom);
+      const units: Record<string, number> = { reserved_stock: left(product?.reserved_stock, a.quantity) };
+      for (const [key, qty] of Object.entries(a.batches)) units['reserved_batches.' + key] = left(product?.reserved_batches?.[key], qty);
+      const holds = Object.fromEntries(Object.entries(units).map(([field, value]) => [field, quantityFromUnits(value, uom)]));
+      const short = !product || Object.values(units).some(value => value < 0);
+      const result = short ? null : await this.productModel.updateOne({ _id }, { $set: holds });
+      if (result?.modifiedCount !== 1) throw new BadRequestException('Reservation mismatch; manager reconciliation is required');
     }
   }
 
@@ -1425,7 +1440,7 @@ export class PosService implements OnModuleDestroy {
       quantity: line.quantity,
       unit: line.saleUnit,
       sale_unit: line.saleUnit,
-      stock_quantity: line.stockQuantity,
+      stock_quantity: savedQty(line.stockQuantity, line.product.unit_of_measure),
       sale_weight_kg: line.saleWeightKg,
       category: line.product.category,
       batch_number: line.batchNumber,

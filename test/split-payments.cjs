@@ -196,6 +196,24 @@ describe('split payments', () => {
     assert.deepEqual(await stock(), { current: 8, reserved: 0 });
   });
 
+  it('approves a sale whose stock was held while another sale, since completed, held the same batch', async () => {
+    const line = qty => ({ lines: [{ productId: String(product), qty, saleUnit: 'Units', discount: 0 }] });
+    const first = await create('held-first', line(5.6));
+    const second = await create('held-second', line(4.4));
+    assert.equal((await review(first, 56000)).status, 201);
+    assert.equal((await review(second, 44000)).status, 201);
+    assert.deepEqual(await stock(), { current: 10, reserved: 10 });
+    await decide(first.id, 'approve');
+    assert.deepEqual(await stock(), { current: 4.4, reserved: 4.4 });
+    await decide(second.id, 'approve');
+    const raw = await db.model('PosCheckout').findById(second.id).lean();
+    assert.equal(raw.payment_review.error, undefined);
+    assert.equal(raw.status, 'completed');
+    assert.deepEqual(await stock(), { current: 0, reserved: 0 });
+    const held = await db.collection('products').findOne({ _id: product });
+    assert.deepEqual(held.reserved_batches, { [Buffer.from('001').toString('hex')]: 0 });
+  });
+
   it('reopens only the rejected part and keeps the cash already taken', async () => {
     const row = await create('reject-part');
     await cash(row, 6000);
