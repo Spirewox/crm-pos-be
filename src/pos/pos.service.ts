@@ -201,8 +201,8 @@ function nairaToKobo(naira: number) {
 }
 
 /**
- * The unit a sale line is saved in. Only a Carton product is sold in a unit the cashier picks; anything else is
- * sold in the product's own unit, whatever name the till still holds (a cart or catalogue from before the CRM
+ * The unit a sale line is saved in. The cashier picks Carton or Kg for a Carton product, and for a Kg product
+ * that has a carton price; anything else is sold in the product's own unit, whatever name the till still holds (a cart or catalogue from before the CRM
  * changed it, e.g. Liters to Units). "Carton" is kept as sent, because it also sets the price.
  */
 export function lineSaleUnit(stockUnit: string | undefined, sent: string | undefined): string {
@@ -212,6 +212,29 @@ export function lineSaleUnit(stockUnit: string | undefined, sent: string | undef
 
 function isCartonUnit(unit?: string) {
   return String(unit || '').trim().toLowerCase().startsWith('carton');
+}
+
+/**
+ * How much of the product's own stock unit a line uses. A Carton line goes by its weighed kg: divided by the carton
+ * weight for a product stocked in cartons, as it is for one stocked in Kg. Online and offline sales both use this.
+ */
+export function lineStockQuantity(
+  product: Pick<ProductDoc, 'name' | 'unit_of_measure' | 'carton_weight'>,
+  line: { saleUnit: string; qty: number; saleWeightKg?: number },
+): number {
+  const stocksCartons = isCartonUnit(product.unit_of_measure);
+  const cartonFromKg = String(product.unit_of_measure || '').trim().toLowerCase() === 'kg' && line.saleUnit === 'Carton';
+  if (!stocksCartons && !cartonFromKg) return line.qty;
+  const cartonWeight = Number(product.carton_weight) || 0;
+  if (line.saleUnit === 'Kg') {
+    if (!(cartonWeight > 0)) throw new BadRequestException(`Set the SKU carton weight before selling ${product.name} by Kg`);
+    return line.qty / cartonWeight;
+  }
+  if (line.saleUnit !== 'Carton') throw new BadRequestException(`Select Carton or Kg for ${product.name}`);
+  if (!(Number(line.saleWeightKg) > 0)) throw new BadRequestException(`Weighed kg is required for Carton sales of ${product.name}`);
+  if (cartonFromKg) return Number(line.saleWeightKg);
+  if (!(cartonWeight > 0)) throw new BadRequestException(`Set the SKU carton weight before selling ${product.name} by Carton`);
+  return Number(line.saleWeightKg) / cartonWeight;
 }
 
 @Injectable()
@@ -1009,9 +1032,8 @@ export class PosService implements OnModuleDestroy {
       }
       if (product.is_active === false) throw new ConflictException('This product is archived.');
       const batches = await this.openBatches(product);
-      const carton = isCartonUnit(product.unit_of_measure);
       const saleUnit = lineSaleUnit(product.unit_of_measure, line.saleUnit || line.sale_unit);
-      if (carton && saleUnit !== 'Carton' && saleUnit !== 'Kg') {
+      if (isCartonUnit(product.unit_of_measure) && saleUnit !== 'Carton' && saleUnit !== 'Kg') {
         throw new BadRequestException(`Select Carton or Kg for ${product.name}`);
       }
       const unitPriceKobo = nairaToKobo(saleUnit === 'Carton' ? product.carton_price || 0 : product.base_selling_price || 0);
@@ -1021,25 +1043,11 @@ export class PosService implements OnModuleDestroy {
       const qty = this.lineQty(line);
       if (qty <= 0) throw new BadRequestException(`Quantity is required for ${product.name}`);
       const saleWeightKg = Number(line.saleWeightKg ?? line.sale_weight_kg);
-      let stockQuantity = qty;
-      let lineSaleWeightKg: number | undefined;
-      if (carton && saleUnit === 'Kg') {
-        if (!(Number(product.carton_weight) > 0)) throw new BadRequestException('Set the SKU carton weight before selling by Kg');
-        stockQuantity = qty / Number(product.carton_weight);
-      } else if (carton && saleUnit === 'Carton') {
-        if (!isHalfCartonMultiple(qty)) {
-          throw new BadRequestException(`Carton quantity for ${product.name} must be a multiple of 0.5`);
-        }
-        if (!(saleWeightKg > 0)) {
-          throw new BadRequestException(`Weighed kg is required for Carton sales of ${product.name}`);
-        }
-        if (!(Number(product.carton_weight) > 0)) {
-          throw new BadRequestException(`Set the SKU carton weight before selling ${product.name} by Carton`);
-        }
-        stockQuantity = saleWeightKg / Number(product.carton_weight);
-        lineSaleWeightKg = saleWeightKg;
+      if (saleUnit === 'Carton' && !isHalfCartonMultiple(qty)) {
+        throw new BadRequestException(`Carton quantity for ${product.name} must be a multiple of 0.5`);
       }
-      stockQuantity = savedQty(stockQuantity, product.unit_of_measure);
+      const lineSaleWeightKg = saleUnit === 'Carton' && saleWeightKg > 0 ? saleWeightKg : undefined;
+      const stockQuantity = savedQty(lineStockQuantity(product, { saleUnit, qty, saleWeightKg }), product.unit_of_measure);
       if (stockQuantity <= 0) throw new BadRequestException(`Quantity is too small to sell for ${product.name}`);
       const already = usedStock.get(String(product._id)) || 0;
       if (Number(product.current_stock || 0) - Number(product.reserved_stock || 0) - already + 1e-9 < stockQuantity) throw new BadRequestException('Insufficient available stock for ' + product.name);
@@ -1066,16 +1074,15 @@ export class PosService implements OnModuleDestroy {
         const allocation = allocations[index];
         const allocatedDiscount = index === allocations.length - 1 ? discountKobo - assignedDiscount : roundKobo(discountKobo * allocation.quantity / stockQuantity);
         assignedDiscount += allocatedDiscount;
+        // The share first, so a line from one batch keeps its exact quantity and kg (15.4 * 15.4 / 15.4 is 15.400000000000002).
+        const share = allocation.quantity / stockQuantity;
         priced.push({
           product,
           batchNumber: allocation.batch_number,
           saleUnit,
-          quantity: qty * allocation.quantity / stockQuantity,
+          quantity: qty * share,
           stockQuantity: allocation.quantity,
-          saleWeightKg:
-            lineSaleWeightKg != null
-              ? lineSaleWeightKg * allocation.quantity / stockQuantity
-              : undefined,
+          saleWeightKg: lineSaleWeightKg != null ? lineSaleWeightKg * share : undefined,
           unitPriceKobo,
           unitCostKobo: allocation.unit_cost,
           discountKobo: allocatedDiscount,

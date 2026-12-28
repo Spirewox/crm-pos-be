@@ -199,6 +199,18 @@ describe('POST /pos/offline-sales', () => {
     assert.equal((await db.model('Sale').findOne({ client_sale_id: created.id }).lean()).customer_name, 'Fresh');
   });
 
+  it('takes the weighed kg when a Kg product is sold by the carton', async () => {
+    const laps = new Types.ObjectId();
+    await db.model('Product').create({ _id: laps, name: 'Chicken Laps', sku: 'LAPS', unit_of_measure: 'Kg', current_stock: 50, base_selling_price: 4_800, carton_price: 46_000, hub });
+    await db.transaction(async () => { await db.model('StockLog').create({ item: laps, type: 'PURCHASE', quantity: 50, quantity_remaining: 50, unit_cost: 4_000, batch_number: 'L1', date: new Date('2026-01-01') }); });
+    const line = { productId: String(laps), name: 'Chicken Laps', qty: 1, unitPrice: 4_600_000, discount: 0, saleUnit: 'Carton' };
+    assert.equal((await api('/offline-sales', sale({ lines: [line] }))).status, 400);
+    const res = await api('/offline-sales', sale({ lines: [{ ...line, saleWeightKg: 10.5 }] }));
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.deepEqual(res.data.data.flags, []);
+    assert.equal(await currentStock(laps), 39.5);
+  });
+
   it('takes carton stock by the weighed kg', async () => {
     const body = sale({ lines: [{ productId: String(carton), name: 'Panla', qty: 1, unitPrice: 3_000_000, discount: 0, saleUnit: 'Carton', saleWeightKg: 25 }] });
     const res = await api('/offline-sales', body);

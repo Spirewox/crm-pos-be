@@ -3,7 +3,7 @@ import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Model, Types } from 'mongoose';
 import { randomUUID } from 'crypto';
 import { allocateFifoCapped, type FifoAllocation } from './fifo';
-import { lineSaleUnit, PosService, type ProductDoc } from './pos.service';
+import { lineSaleUnit, lineStockQuantity, PosService, type ProductDoc } from './pos.service';
 import { CheckoutService } from './checkout.service';
 import { isDeviceToken, type PosOutboxActor } from './pos-auth';
 import {
@@ -21,7 +21,6 @@ export const OFFLINE_SALES_OFF = 'Offline selling is turned off for this locatio
 
 type Line = { productId: string; qty: number; unitPriceKobo: number; discountKobo: number; saleUnit: string; saleWeightKg?: number; name?: string };
 type CustomerIn = { clientId: string; name: string; phone?: string };
-const isCarton = (unit?: string) => String(unit || '').trim().toLowerCase().startsWith('carton');
 const koboInt = (value: unknown, label: string) => {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < 0) throw new BadRequestException(`${label} must be a non-negative integer in kobo`);
@@ -158,20 +157,6 @@ export class OfflineSalesService {
     });
   }
 
-  /** How much of the product's stock unit a line uses (the same rules as pos.service priceCart). */
-  private stockQuantity(product: ProductDoc, line: Line) {
-    if (!isCarton(product.unit_of_measure)) return line.qty;
-    const weight = Number(product.carton_weight) || 0;
-    if (line.saleUnit === 'Kg') {
-      if (!(weight > 0)) throw new BadRequestException(`Set the SKU carton weight before selling ${product.name} by Kg`);
-      return line.qty / weight;
-    }
-    if (line.saleUnit !== 'Carton') throw new BadRequestException(`Select Carton or Kg for ${product.name}`);
-    if (!(weight > 0)) throw new BadRequestException(`Set the SKU carton weight before selling ${product.name} by Carton`);
-    if (!(Number(line.saleWeightKg) > 0)) throw new BadRequestException(`Weighed kg is required for Carton sales of ${product.name}`);
-    return Number(line.saleWeightKg) / weight;
-  }
-
   private async existingView(sale: any) {
     return { data: { ...(await this.saleView(sale)), recordedAt: sale.recorded_at || sale.date, syncedAt: sale.synced_at || sale.createdAt }, idempotent: true };
   }
@@ -273,7 +258,7 @@ export class OfflineSalesService {
       if (!product || String(product.hub) !== hubId) throw new ForbiddenException('A product on this sale is not stocked at this location');
       const line = { ...sent, saleUnit: lineSaleUnit(product.unit_of_measure, sent.saleUnit) };
       // An offline sale is never refused, so an amount too small to store counts as the smallest one.
-      const stockQuantity = quantityFromUnits(Math.max(1, quantityUnits(this.stockQuantity(product, line), product.unit_of_measure)), product.unit_of_measure);
+      const stockQuantity = quantityFromUnits(Math.max(1, quantityUnits(lineStockQuantity(product, line), product.unit_of_measure)), product.unit_of_measure);
       const name = product.name;
       snapshotLines.push({ product: { _id: product._id, sku: (product as any).sku }, name, saleUnit: line.saleUnit, quantity: line.qty,
         unitPriceKobo: line.unitPriceKobo, discountKobo: line.discountKobo, ...(line.saleWeightKg ? { saleWeightKg: line.saleWeightKg } : {}) });

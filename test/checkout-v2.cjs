@@ -1106,6 +1106,29 @@ describe('customer checkout and payment recovery', () => {
     assert.deepEqual(sale.items.map(i => [i.unit, i.sale_unit]), sale.items.map(() => ['Units', 'Units']));
     assert.equal(sale.items.reduce((sum, i) => sum + i.quantity, 0), 2);
   });
+  // A product stocked in Kg can have a carton price too: a carton takes its weighed kg, not 1 kg.
+  it('sells a Kg product by the carton: the carton price, and the weighed kg off its stock', async () => {
+    const laps = new Types.ObjectId();
+    await db.model('Product').create({ _id: laps, name: 'Chicken Laps', sku: 'LAPS', unit_of_measure: 'Kg', current_stock: 50, base_selling_price: 4_800, carton_price: 46_000, hub });
+    await db.transaction(async () => { await db.model('StockLog').create({ item: laps, type: 'PURCHASE', quantity: 50, quantity_remaining: 50, unit_cost: 4_000, batch_number: 'L1', date: new Date('2026-01-01') }); });
+    const line = (extra) => ({ lines: [{ productId: String(laps), discount: 0, ...extra }] });
+    for (const [bad, reason] of [[{ qty: 1, saleUnit: 'Carton' }, /Weighed kg is required/], [{ qty: 0.7, saleUnit: 'Carton', saleWeightKg: 7 }, /multiple of 0.5/], [{ qty: 1, saleUnit: 'Carton', saleWeightKg: 51 }, /Insufficient/]]) {
+      const refused = await api('/checkouts', draft('laps-bad-' + (bad.saleWeightKg || 0), line(bad)));
+      assert.equal(refused.status, 400); assert.match(refused.data.message, reason);
+    }
+    const row = await create('laps-carton', line({ qty: 1.5, saleUnit: 'Carton', saleWeightKg: 15.4 }));
+    assert.equal(row.totalKobo, 6_900_000);
+    assert.equal((await db.model('Product').findById(laps).lean()).reserved_stock, 15.4);
+    assert.equal((await manual(row)).status, 201);
+    const sale = await db.model('Sale').findOne({ client_sale_id: 'laps-carton' }).lean();
+    assert.deepEqual(sale.items.map(i => [i.quantity, i.sale_unit, i.stock_quantity, i.sale_weight_kg, i.unit_price]), [[1.5, 'Carton', 15.4, 15.4, 46_000]]);
+    assert.equal(sale.profit_amount, 7_400);
+    const kg = await create('laps-kg', line({ qty: 2, saleUnit: 'Kg' }));
+    assert.equal(kg.totalKobo, 960_000);
+    assert.equal((await manual(kg)).status, 201);
+    const left = await db.model('Product').findById(laps).lean();
+    assert.deepEqual([left.current_stock, left.reserved_stock], [32.6, 0]);
+  });
   // 1.1 kg x N3,800 is 418000.00000000006 kobo in float maths; the checkout was refused as not a whole kobo (live, 20 Dec 2026).
   it('prices a kg quantity to the whole kobo, so the checkout and its transfer review go through', async () => {
     const shawa = new Types.ObjectId();
