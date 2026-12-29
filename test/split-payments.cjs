@@ -416,6 +416,84 @@ describe('split payments', () => {
     assert.equal(await db.model('Sale').countDocuments(), 1);
   });
 
+  describe('a balance not collected by the end of the day', () => {
+    const DAY = 86_400_000;
+    const credits = () => db.model('CreditRecord').find().lean();
+    // Moves everything that happened on the checkout back by whole days, as if the till closed and nobody came back.
+    async function age(id, days = 1) {
+      const row = await db.collection('pos_checkouts').findOne({ _id: new Types.ObjectId(id) });
+      const back = value => value && new Date(+new Date(value) - days * DAY);
+      await db.collection('pos_checkouts').updateOne({ _id: row._id }, { $set: { createdAt: back(row.createdAt),
+        parts: (row.parts || []).map(p => ({ ...p, ...(p.confirmed_at ? { confirmed_at: back(p.confirmed_at) } : {}) })),
+        ...(row.payment_review ? { 'payment_review.submissions': row.payment_review.submissions.map(s => ({ ...s, submitted_at: back(s.submitted_at),
+          ...(s.decided_at ? { decided_at: back(s.decided_at) } : {}) })) } : {}) } });
+      await db.collection('pos_payment_attempts').updateMany({ checkout: row._id }, [{ $set: { createdAt: { $subtract: ['$createdAt', days * DAY] } } }]);
+    }
+    const lagosDay = (at = Date.now()) => new Date(+at + 3_600_000).toISOString().slice(0, 10);
+    beforeEach(() => { process.env.POS_DAY_END_CREDIT_FROM = lagosDay(Date.now() - 5 * DAY); });
+    after(() => { delete process.env.POS_DAY_END_CREDIT_FROM; });
+
+    it('records the sale as partial credit, with the customer owing the rest', async () => {
+      const row = await create('short-transfer');
+      await review(row, 19000);
+      await decide(row.id, 'approve');
+      await age(row.id);
+      await service.tick();
+      const done = await get(row.id);
+      assert.deepEqual([done.status, done.paymentMode, done.totalKobo, done.dueKobo, done.creditKobo], ['completed', 'partial_credit', 20000, 19000, 1000]);
+      const record = await sale('short-transfer');
+      assert.deepEqual([record.payment_mode, record.amount, record.amount_paid, record.status, record.payment_type], ['Partial Credit', 200, 190, 'Pending', 'Transfer']);
+      assert.equal(lagosDay(record.date), lagosDay(Date.now() - DAY), 'the sale keeps the day it was made');
+      const [credit, ...others] = await credits();
+      assert.equal(others.length, 0);
+      assert.deepEqual([String(credit.customer), credit.amount_owed, credit.original_amount, credit.status, String(credit.sale)], [String(customer), 10, 10, 'Pending', String(record._id)]);
+      assert.equal(credit.due_date.toISOString(), new Date(lagosDay() + 'T23:59:59+01:00').toISOString());
+      assert.deepEqual(await stock(), { current: 8, reserved: 0 });
+      assert.deepEqual(done.receipt.payments.map(p => [p.method, p.amount]), [['Transfer', 19000], ['Credit', 1000]]);
+      await service.tick();
+      assert.equal((await credits()).length, 1, 'once only');
+    });
+
+    // Each stays open, with its stock held and no debt recorded.
+    const left = [
+      ['the day is not over', async row => { await cash(row, 15000); }],
+      ['nothing was paid', async row => { await age(row.id); }],
+      ['part is still with the reviewers', async row => { await cash(row, 5000); await review(row, 10000); await age(row.id); }],
+      ['a Moniepoint request may still be paid', async row => { await cash(row, 5000); await moniepoint(row); await age(row.id); }],
+      ['a reviewer decided a part today, so the cashier has today to collect', async row => { await review(row, 19000); await age(row.id); await decide(row.id, 'approve'); }],
+      ['the sale is from before the rule started', async row => { await cash(row, 15000); await age(row.id, 6); }],
+      ['the rule is not switched on', async row => { await cash(row, 15000); await age(row.id); delete process.env.POS_DAY_END_CREDIT_FROM; }],
+    ];
+    for (const [why, arrange] of left) it(`leaves the sale open when ${why}`, async () => {
+      const row = await create('left-open');
+      await arrange(row);
+      await service.tick();
+      assert.equal((await get(row.id)).status, 'awaiting');
+      assert.equal((await credits()).length, 0);
+      assert.deepEqual(await stock(), { current: 10, reserved: 2 });
+    });
+
+    it('records the balance when the rest was rejected and never sent again', async () => {
+      const row = await create('rest-rejected');
+      await cash(row, 15000); await review(row, 5000); await decide(row.id, 'reject');
+      await age(row.id);
+      await service.tick();
+      assert.equal((await get(row.id)).status, 'completed');
+      assert.equal((await credits())[0].amount_owed, 50);
+    });
+
+    it('adds an uncollected upfront balance to the credit already agreed, and keeps its due date', async () => {
+      const dueDate = lagosDay(Date.now() + 7 * DAY);
+      const row = await create('short-upfront', { paymentMode: 'partial_credit', upfrontKobo: 12000, dueDate });
+      await cash(row, 10000);
+      await age(row.id);
+      await service.tick();
+      const [credit] = await credits();
+      assert.deepEqual([credit.amount_owed, credit.due_date.toISOString()], [100, new Date(dueDate + 'T23:59:59+01:00').toISOString()]);
+      assert.equal((await sale('short-upfront')).amount_paid, 100);
+    });
+  });
+
   describe('unfinished checkouts', () => {
     it('lets a manager cancel a checkout the customer left after paying cash, and only once', async () => {
       const row = await create('left-after-cash');

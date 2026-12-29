@@ -41,6 +41,15 @@ export function offlineRest(totalKobo: number, priorKobo: number, payments: Offl
 /** Reviewer-cancelled split sales whose money was already taken; the CRM gives it back (refunds are CRM-only). */
 export const CASH_TO_GIVE_BACK = 'pos_cash_to_give_back';
 
+/** Start of the Lagos business day (no daylight saving there). */
+const lagosDayStart = (at: number) => new Date(new Date(at + 3_600_000).toISOString().slice(0, 10) + 'T00:00:00+01:00');
+/** The last time money was sent, decided or asked for on a checkout: a balance is left until the end of that day. */
+function lastPaymentActivity(row: any, attempts: any[]): number {
+  const times = [row.createdAt, ...storedParts(row).map(p => p.confirmed_at), ...attempts.map(a => a.createdAt),
+    ...(row.payment_review?.submissions || []).flatMap((s: any) => [s.submitted_at, s.decided_at])];
+  return Math.max(...times.filter(Boolean).map((t: any) => +new Date(t)));
+}
+
 const TRANSFER_GRACE_MS = 5 * 60_000;
 const ACTIVE = ['queued', 'pending', 'unknown', 'review'];
 const SQUAD_REMOVED = 'Squad is no longer supported. If the customer paid, confirm the money manually.';
@@ -1401,12 +1410,47 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * End of day (docs/payment-review.md "Balances left at the end of the day"): a sale with part of the money taken
+   * and the rest never collected is recorded as partial credit, so the customer is shown as owing the balance.
+   * Off until POS_DAY_END_CREDIT_FROM (YYYY-MM-DD) is set; sales made before that day are never converted.
+   * A sale nobody paid anything on is left alone: nothing shows the customer took the goods.
+   */
+  private async convertUnpaidBalances() {
+    const from = process.env.POS_DAY_END_CREDIT_FROM?.trim();
+    if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from)) return;
+    const today = lagosDayStart(Date.now());
+    const due = await this.model('PosCheckout').find({ kind: 'sale', status: { $in: COLLECTING }, offline: { $exists: false },
+      createdAt: { $gte: new Date(from + 'T00:00:00+01:00'), $lt: today }, 'parts.status': 'confirmed', 'payment_review.state': { $nin: ['waiting', 'deciding'] },
+      abandon_request: { $exists: false } }).select('_id').sort({ createdAt: 1 }).limit(50).lean();
+    for (const candidate of due) {
+      await this.atomic(async () => {
+        const row = await this.lock(candidate._id);
+        if (!COLLECTING.includes(row.status) || row.abandon_request || ['waiting', 'deciding'].includes(row.payment_review?.state)) return;
+        const attempts = await this.model('PosPaymentAttempt').find({ checkout: row._id }).lean();
+        // Money may still arrive on the terminal, or has arrived and is being recorded.
+        if (attempts.some((a: any) => ACTIVE.includes(a.status))) return;
+        if (lastPaymentActivity(row, attempts) >= +today) return;
+        const { totals } = await this.parts(row);
+        if (totals.paidKobo <= 0 || totals.heldKobo > 0 || totals.remainingKobo <= 0) return;
+        row.due_kobo = totals.paidKobo;
+        row.credit_kobo = row.total_kobo - totals.paidKobo;
+        // A partial-credit sale keeps the date agreed with the customer; otherwise the balance is due today.
+        if (row.mode !== 'partial_credit' || !row.due_date) row.due_date = new Date(+today + 86_400_000 - 1000);
+        row.mode = 'partial_credit';
+        await this.complete(row, undefined, 'day_end');
+        eventLog('info', 'day_end_balance_to_credit', { checkoutId: String(row._id), hubId: String(row.hub) });
+      }).catch(error => eventLog('warn', 'day_end_balance_retry', { checkoutId: String(candidate._id), code: error?.code === 112 ? 'write_conflict' : 'conversion_error' }));
+    }
+  }
+
   async tick() {
     if (this.working) return; this.working = true;
     try {
       await this.convertExpiredTransfers();
       await this.applyReviewDecisions();
       await this.applyAbandonRequests();
+      await this.convertUnpaidBalances();
       if (bullmqReconciliationEnabled()) return;
       for (let i = 0; i < 10; i++) {
         if (await this.processInbox() === 'empty') break;

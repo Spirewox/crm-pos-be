@@ -205,6 +205,18 @@ A cancel does what a reviewer cancel does:
 Cancelling an already cancelled checkout changes nothing. While a Moniepoint request is pending, unknown or in
 review, the cancel is refused: wait for it, which takes up to 5 minutes, or check the terminal.
 
+### Balances left at the end of the day
+
+A sale with part of the money taken and the rest never collected becomes **partial credit** once the day is over
+(Lagos time), so it shows on the sales list and the customer is shown as owing the balance. The POS worker does it
+on its tick (`convertUnpaidBalances`); `confirmation_source` is `day_end`.
+
+- `POS_DAY_END_CREDIT_FROM` (`YYYY-MM-DD`) switches it on. Sales made before that day are never converted. Empty: off.
+- "The day" is the day of the last payment activity: a part approved this morning gives the cashier until tonight.
+- The sale keeps its own date. The credit is due on the day it is recorded; a partial-credit sale keeps its agreed date.
+- Left alone: sales with nothing paid, a part with the reviewers, a live Moniepoint request, a cancel in progress,
+  credit repayments and offline sales.
+
 ### Status on the till's transaction list
 
 `GET /pos/transactions` (and `/pos/transactions/:reference`) adds `payment` to checkout rows, so the till
