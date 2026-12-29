@@ -43,6 +43,8 @@ export const CASH_TO_GIVE_BACK = 'pos_cash_to_give_back';
 
 /** Start of the Lagos business day (no daylight saving there). */
 const lagosDayStart = (at: number) => new Date(new Date(at + 3_600_000).toISOString().slice(0, 10) + 'T00:00:00+01:00');
+/** Part-paid sales made from this day become partial credit at the end of the day (agreed 2026-12-29). */
+const DAY_END_CREDIT_FROM = '2026-12-29';
 /** The last time money was sent, decided or asked for on a checkout: a balance is left until the end of that day. */
 function lastPaymentActivity(row: any, attempts: any[]): number {
   const times = [row.createdAt, ...storedParts(row).map(p => p.confirmed_at), ...attempts.map(a => a.createdAt),
@@ -1413,12 +1415,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   /**
    * End of day (docs/payment-review.md "Balances left at the end of the day"): a sale with part of the money taken
    * and the rest never collected is recorded as partial credit, so the customer is shown as owing the balance.
-   * Off until POS_DAY_END_CREDIT_FROM (YYYY-MM-DD) is set; sales made before that day are never converted.
+   * Sales made before DAY_END_CREDIT_FROM are never converted. POS_DAY_END_CREDIT_FROM replaces that day, or is `off`.
    * A sale nobody paid anything on is left alone: nothing shows the customer took the goods.
    */
   private async convertUnpaidBalances() {
-    const from = process.env.POS_DAY_END_CREDIT_FROM?.trim();
-    if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from)) return;
+    const from = process.env.POS_DAY_END_CREDIT_FROM?.trim() || DAY_END_CREDIT_FROM;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) return;
     const today = lagosDayStart(Date.now());
     const due = await this.model('PosCheckout').find({ kind: 'sale', status: { $in: COLLECTING }, offline: { $exists: false },
       createdAt: { $gte: new Date(from + 'T00:00:00+01:00'), $lt: today }, 'parts.status': 'confirmed', 'payment_review.state': { $nin: ['waiting', 'deciding'] },

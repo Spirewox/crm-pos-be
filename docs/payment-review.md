@@ -211,7 +211,8 @@ A sale with part of the money taken and the rest never collected becomes **parti
 (Lagos time), so it shows on the sales list and the customer is shown as owing the balance. The POS worker does it
 on its tick (`convertUnpaidBalances`); `confirmation_source` is `day_end`.
 
-- `POS_DAY_END_CREDIT_FROM` (`YYYY-MM-DD`) switches it on. Sales made before that day are never converted. Empty: off.
+- It covers sales made from 29 December 2026 (`DAY_END_CREDIT_FROM`); older ones are never converted.
+  `POS_DAY_END_CREDIT_FROM` (`YYYY-MM-DD`) replaces that day; `off` turns the rule off.
 - "The day" is the day of the last payment activity: a part approved this morning gives the cashier until tonight.
 - The sale keeps its own date. The credit is due on the day it is recorded; a partial-credit sale keeps its agreed date.
 - Left alone: sales with nothing paid, a part with the reviewers, a live Moniepoint request, a cancel in progress,

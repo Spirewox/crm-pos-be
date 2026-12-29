@@ -462,7 +462,9 @@ describe('split payments', () => {
       ['a Moniepoint request may still be paid', async row => { await cash(row, 5000); await moniepoint(row); await age(row.id); }],
       ['a reviewer decided a part today, so the cashier has today to collect', async row => { await review(row, 19000); await age(row.id); await decide(row.id, 'approve'); }],
       ['the sale is from before the rule started', async row => { await cash(row, 15000); await age(row.id, 6); }],
-      ['the rule is not switched on', async row => { await cash(row, 15000); await age(row.id); delete process.env.POS_DAY_END_CREDIT_FROM; }],
+      ['the rule is switched off', async row => { await cash(row, 15000); await age(row.id); process.env.POS_DAY_END_CREDIT_FROM = 'off'; }],
+      ['it was made before 29 December 2026, when the rule began', async row => { delete process.env.POS_DAY_END_CREDIT_FROM; await cash(row, 15000);
+        await age(row.id, Math.floor((Date.now() - Date.parse('2026-12-28T12:00:00+01:00')) / DAY) + 1); }],
     ];
     for (const [why, arrange] of left) it(`leaves the sale open when ${why}`, async () => {
       const row = await create('left-open');
