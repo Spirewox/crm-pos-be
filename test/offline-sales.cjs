@@ -237,4 +237,15 @@ describe('POST /pos/offline-sales', () => {
     assert.equal(list.status, 200);
     assert.deepEqual(list.data.data, [{ id: String(customer), name: 'Buyer', phone: '08030000001' }]);
   });
+
+  it('knows a customer by any of their numbers, online and offline', async () => {
+    await db.model('Customer').updateOne({ _id: customer }, { $set: { other_phones: ['09070000002'] } });
+    assert.deepEqual((await api('/customers/cache')).data.data, [{ id: String(customer), name: 'Buyer', phone: '08030000001', otherPhones: ['09070000002'] }]);
+    const found = await api('/customers?q=0907000', undefined, pinToken);
+    assert.deepEqual(found.data.data.map((c) => c.id), [String(customer)]);
+    const online = await api('/customers', { name: 'Buyer again', phone: '+2349070000002' }, pinToken);
+    assert.equal(online.data.data.id, String(customer), JSON.stringify(online.data));
+    const offline = await api('/offline-customers', { clientId: 'cus-till-a-other', name: 'Buyer again', phone: '09070000002', createdById: String(cashier) });
+    assert.equal(offline.data.data.id, String(customer), JSON.stringify(offline.data));
+  });
 });

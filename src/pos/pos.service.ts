@@ -1,3 +1,4 @@
+import { customerPhoneMatch, otherPhonesOf } from './customer-phone';
 import { allocateFifo } from './fifo';
 import { fenceProduct } from './inventory-guard';
 import { saleMethod, salePaymentType } from './payment-parts';
@@ -1308,6 +1309,7 @@ export class PosService implements OnModuleDestroy {
       filter.$or = [
         { customer_name: { $regex: safe, $options: 'i' } },
         { customer_phone: { $regex: safe, $options: 'i' } },
+        { other_phones: { $regex: safe, $options: 'i' } },
       ];
     }
     const rows = await this.customerModel.find(filter).sort({ customer_name: 1 }).limit(10).lean();
@@ -1316,6 +1318,7 @@ export class PosService implements OnModuleDestroy {
         id: String(row._id),
         name: row.customer_name,
         phone: row.customer_phone,
+        ...otherPhonesOf(row as any),
       })),
     };
   }
@@ -1327,7 +1330,7 @@ export class PosService implements OnModuleDestroy {
     if (!name) throw new BadRequestException('Customer name is required');
     if (phone) {
       if (!/^\+?\d{7,15}$/.test(phone)) throw new BadRequestException('Enter a phone number for this customer');
-      const existing = await this.customerModel.findOne({ customer_phone: phone });
+      const existing = await this.customerModel.findOne(customerPhoneMatch(phone));
       if (existing) {
         if (String(existing.customer_location) !== hubId) {
           throw new BadRequestException('This phone already belongs to a customer at another location');

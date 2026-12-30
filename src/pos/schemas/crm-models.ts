@@ -153,6 +153,8 @@ export const CustomerSchema = new Schema(
     customer_type: { type: String, required: true },
     customer_name: { type: String, required: true },
     customer_phone: String,
+    // More numbers for the same person, managed in the CRM.
+    other_phones: { type: [String], default: undefined },
     customer_location: { type: Schema.Types.ObjectId, ref: 'Hub', required: true },
     assigned_agent: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     added_by: { type: Schema.Types.ObjectId, ref: 'User', required: true },

@@ -1,3 +1,4 @@
+import { customerPhoneMatch, otherPhonesOf } from './customer-phone';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Model, Types } from 'mongoose';
@@ -75,7 +76,7 @@ export class OfflineSalesService {
     }
     if (input.phone) {
       if (!/^\+?\d{7,15}$/.test(input.phone)) return { problem: 'The phone number is not valid.' };
-      const existing = await Customer.findOne({ customer_phone: input.phone }).lean();
+      const existing = await Customer.findOne(customerPhoneMatch(input.phone)).lean();
       if (existing) {
         if (String(existing.customer_location) !== hubId) return { problem: 'This phone already belongs to a customer at another location.' };
         return { customer: existing };
@@ -112,7 +113,7 @@ export class OfflineSalesService {
   }
 
   /**
-   * GET /pos/customers/cache: every customer at the till's outlet (id, name, phone), which the till
+   * GET /pos/customers/cache: every customer at the till's outlet (id, name, numbers), which the till
    * keeps so it can pick customers offline. A PIN session or the till's device token.
    */
   async customerList(user: PosOutboxActor) {
@@ -120,8 +121,8 @@ export class OfflineSalesService {
     const device = await this.model('PosDevice').findOne({ device_id: user.deviceId, revoked: { $ne: true } }).lean();
     if (!device || String(device.hub) !== user.hubId) throw new ForbiddenException('This till is bound to another location');
     const rows = await this.model('Customer').find({ customer_location: new Types.ObjectId(user.hubId) })
-      .select('customer_name customer_phone').sort({ customer_name: 1 }).limit(20_000).lean();
-    return { data: rows.filter((row) => String(row.customer_name || '').trim()).map((row) => ({ id: String(row._id), name: row.customer_name, phone: row.customer_phone || undefined })) };
+      .select('customer_name customer_phone other_phones').sort({ customer_name: 1 }).limit(20_000).lean();
+    return { data: rows.filter((row) => String(row.customer_name || '').trim()).map((row) => ({ id: String(row._id), name: row.customer_name, phone: row.customer_phone || undefined, ...otherPhonesOf(row as any) })) };
   }
 
   /** POST /pos/offline-customers: a customer the till added offline, sent ahead of its sale. */
