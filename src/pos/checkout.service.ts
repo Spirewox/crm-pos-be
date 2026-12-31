@@ -95,6 +95,9 @@ const reviewView = (review: any) => review ? {
     decidedAt: s.decided_at || null, decidedByName: s.decided_by_name || null, partId: s.part_id || null })),
 } : null;
 
+/** An archived credit is still owed but closed to payments (the CRM archives and restores it). */
+const ARCHIVED_CREDIT = 'This credit is archived. A credit reviewer has to restore it in Sales OS first';
+
 @Injectable()
 export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>;
@@ -191,6 +194,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           if (!Types.ObjectId.isValid(input.creditId)) throw new BadRequestException('Choose an outstanding credit');
           credit = await this.model('CreditRecord').findOne({ _id: input.creditId, customer: customer._id, status: { $in: ['Pending', 'Overdue'] } });
           due = money(input.amountKobo); total = due;
+          if (credit?.archived_at) throw new BadRequestException(ARCHIVED_CREDIT);
           if (!credit || due <= 0 || due > kobo(credit.amount_owed)) throw new BadRequestException('Amount exceeds the outstanding credit');
         } else {
           const reservation = await this.pos.reservePayment(user, { ...input, hubId: user.hubId, deviceId: user.deviceId });
@@ -692,6 +696,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (counted) return null;
       if (row.kind === 'repayment') {
         const credit = await this.model('CreditRecord').findById(row.credit);
+        if (credit?.archived_at) return paidReview('The credit was archived before this payment arrived');
         if (!credit || ['Clear', 'Voided'].includes(credit.status) || kobo(credit.amount_owed) < row.due_kobo) return paidReview('Outstanding credit changed before this payment arrived');
       }
       if (!(await this.takeMoniepointPart(row, current, event.method))) {
@@ -856,6 +861,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
     } else {
       // Write fence serializes with CRM's transaction-backed repayment path.
       const credit = await this.model('CreditRecord').findOneAndUpdate({ _id: row.credit }, { $inc: { __v: 1 } }, { returnDocument: 'after' });
+      if (credit?.archived_at) throw new ConflictException(ARCHIVED_CREDIT);
       if (!credit || ['Clear', 'Voided'].includes(credit.status) || kobo(credit.amount_owed) < row.due_kobo) throw new ConflictException('Outstanding credit changed; reconcile this payment');
       const balance = kobo(credit.amount_owed) - row.due_kobo;
       credit.amount_owed = balance / 100; credit.status = creditStatus(balance, credit.due_date); credit.last_payment_date = new Date();
@@ -1324,7 +1330,12 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   async credits(user: PosJwtPayload, customerId: string) {
     await this.actor(user); const customer = await this.customer(user, customerId);
     const rows = await this.model('CreditRecord').find({ customer: customer._id, status: { $in: ['Pending', 'Overdue'] }, amount_owed: { $gt: 0 } }).sort({ due_date: 1 }).lean();
-    return { data: rows.map(r => ({ id: String(r._id), saleReference: r.sale_reference, amountKobo: kobo(r.amount_owed), dueDate: r.due_date, status: r.status })) };
+    // Archived credits can't be repaid here. Their total is a warning when the customer buys on credit again.
+    const open = rows.filter(r => !r.archived_at);
+    return {
+      data: open.map(r => ({ id: String(r._id), saleReference: r.sale_reference, amountKobo: kobo(r.amount_owed), dueDate: r.due_date, status: r.status })),
+      archivedKobo: rows.reduce((sum, r) => sum + (r.archived_at ? kobo(r.amount_owed) : 0), 0),
+    };
   }
 
   async reviews(user: PosJwtPayload) {

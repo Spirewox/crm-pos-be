@@ -88,4 +88,6 @@ export const CreditRecordSchema = new Schema({
   status: String, payment_terms: String, payments: { type: [Schema.Types.Mixed], default: [] },
   repayment_timelines: { type: [Number], default: [] }, due_date_extensions: { type: [Schema.Types.Mixed], default: [] },
   extension_count: { type: Number, default: 0 }, flagged: { type: Boolean, default: false },
+  // Set by the CRM: still owed, but out of the figures and closed to payments until restored.
+  archived_at: { type: Date, default: null },
 }, { collection: 'creditrecords', timestamps: true });

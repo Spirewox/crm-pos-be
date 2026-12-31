@@ -547,6 +547,42 @@ describe('split payments', () => {
     });
   });
 
+  describe('an archived credit (still owed, but closed to payments until the CRM restores it)', () => {
+    const owe = async () => { await create('owing', { paymentMode: 'full_credit', dueDate: '2099-01-01' }); return db.model('CreditRecord').findOne(); };
+    const archive = (credit, archived_at = new Date()) => db.db.collection('creditrecords').updateOne({ _id: credit._id }, { $set: { archived_at } });
+    const collect = (credit, clientSaleId) => api('/credit-collections', { clientSaleId, customerId: String(customer), creditId: String(credit._id), amountKobo: 5000 });
+
+    it('is not offered for repayment, only its total, until it is restored', async () => {
+      const credit = await owe();
+      assert.deepEqual([(await api(`/customers/${customer}/credits`)).data].map(r => [r.data.length, r.archivedKobo]), [[1, 0]]);
+      await archive(credit);
+      assert.deepEqual((await api(`/customers/${customer}/credits`)).data, { data: [], archivedKobo: 20000 });
+      const refused = await collect(credit, 'repay-archived');
+      assert.equal(refused.status, 400); assert.match(JSON.stringify(refused.data), /archived/);
+      await archive(credit, null);
+      assert.equal((await collect(credit, 'repay-restored')).status, 201);
+    });
+
+    it('takes no payment when it is archived after the repayment was started', async () => {
+      const credit = await owe(), row = (await collect(credit, 'repay-midway')).data;
+      await archive(credit);
+      const paid = await cash(row, 5000);
+      assert.equal(paid.status, 409); assert.match(JSON.stringify(paid.data), /archived/);
+      const after = await db.model('CreditRecord').findById(credit._id);
+      assert.deepEqual([after.amount_owed, after.payments.length], [200, 0]);
+      await archive(credit, null);
+      assert.equal((await cash(await get(row.id), 5000)).status, 201);
+      assert.equal((await db.model('CreditRecord').findById(credit._id)).amount_owed, 150);
+    });
+
+    it('still lets the customer buy on credit', async () => {
+      await archive(await owe());
+      await create('owing-again', { paymentMode: 'full_credit', dueDate: '2099-01-01' });
+      const { data } = await api(`/customers/${customer}/credits`);
+      assert.deepEqual([data.data.map(c => c.amountKobo), data.archivedKobo], [[20000], 20000]);
+    });
+  });
+
   describe('unfinished checkouts', () => {
     it('lets a manager cancel a checkout the customer left after paying cash, and only once', async () => {
       const row = await create('left-after-cash');
