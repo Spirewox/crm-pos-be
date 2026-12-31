@@ -164,6 +164,10 @@ old rule.
   include it. The view's parts and submissions carry `overpaidKobo`, a receipt payment carries `overpaid` (kobo), and
   the outbox event carries `overpaid_kobo`.
 - A rejected part drops its overpayment with it.
+- Credit repayments: the till collects at most what's owed, so a round figure over the debt is overpaid like on a
+  sale. When the customer chose to repay less than they owe and sent a little more, approval puts the extra on the
+  rest of that debt first (`extraToDebt`): `due_kobo`, `total_kobo` and the part grow by it, and only what's beyond
+  the debt stays `overpaid_kobo`.
 - On approval the POS worker writes a `pos_cash_to_give_back` record with `origin: 'overpaid'` (one per checkout,
   `amount_kobo` adding up its overpaid parts; each part also has `sent_kobo`), `approved_by`, `approved_by_name`. The
   CRM closes it as given back or kept for the customer (`status: 'kept'`, a record only: no balance is created).

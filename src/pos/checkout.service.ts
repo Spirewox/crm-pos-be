@@ -1171,6 +1171,25 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * A repayment sent for more than the amount being repaid: while the customer still owes on this credit, the
+   * extra pays that first, and only what's beyond the debt is overpaid. Done on approval, against what is owed
+   * then, so a rejected payment leaves the repayment as it was.
+   */
+  private async extraToDebt(row: any, part: PaymentPart, submission: any) {
+    if (row.kind !== 'repayment' || !part.overpaid_kobo) return;
+    const credit = await this.model('CreditRecord').findById(row.credit);
+    if (!credit || ['Clear', 'Voided'].includes(credit.status)) return;
+    const toDebt = Math.min(part.overpaid_kobo, kobo(credit.amount_owed) - row.due_kobo);
+    if (toDebt <= 0) return;
+    row.due_kobo += toDebt; row.total_kobo += toDebt;
+    for (const sent of [part, submission]) {
+      sent.amount_kobo += toDebt;
+      sent.overpaid_kobo -= toDebt;
+      if (!sent.overpaid_kobo) delete sent.overpaid_kobo;
+    }
+  }
+
+  /**
    * A reviewer approved a transfer or card part the customer overpaid (specs/pos-overpayment.md). The sale
    * counts only what was owed; the extra is listed on "money to give back" with origin 'overpaid', where the
    * CRM marks it given back or kept for the customer. One record per checkout, adding up its overpaid parts.
@@ -1218,6 +1237,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
           const parts = this.ensureParts(row);
           const part = parts.find(p => p.review_submission_id === submission.id);
           if (action === 'approve') {
+            if (part) await this.extraToDebt(row, part, submission);
             const reason = `Payment review approved by ${decision.by_name}`;
             row.manual = { actor: decision.by, actualMethod: submission.method, account: 'Payment review',
               reason, externalReference: submission.reference || '',

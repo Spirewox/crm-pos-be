@@ -496,6 +496,57 @@ describe('split payments', () => {
     });
   });
 
+  describe('a repayment sent for a little more (specs/pos-overpayment.md)', () => {
+    const owe = async () => { await create('owing', { paymentMode: 'full_credit', dueDate: '2099-01-01' }); return db.model('CreditRecord').findOne(); };
+    const repay = async (credit, amountKobo) => {
+      const r = await api('/credit-collections', { clientSaleId: 'repay-over', customerId: String(customer), creditId: String(credit._id), amountKobo });
+      assert.equal(r.status, 201, JSON.stringify(r.data)); return r.data;
+    };
+    const extras = () => db.db.collection('pos_cash_to_give_back').find().toArray();
+
+    it('clears the debt and lists the extra as overpaid', async () => {
+      const credit = await owe(), row = await repay(credit, 20000);
+      assert.equal((await review(row, 25000)).status, 201);
+      await decide(row.id, 'approve');
+      const after = await db.model('CreditRecord').findById(credit._id);
+      assert.deepEqual([after.amount_owed, after.status, after.payments.map(p => p.amount)], [0, 'Clear', [200]]);
+      const [extra] = await extras();
+      assert.deepEqual([extra.kind, extra.origin, extra.amount_kobo, extra.parts[0].sent_kobo], ['repayment', 'overpaid', 5000, 25000]);
+    });
+
+    it('puts the extra on the rest of the debt before calling any of it overpaid', async () => {
+      const credit = await owe(), row = await repay(credit, 5000);
+      await review(row, 8000);
+      await decide(row.id, 'approve');
+      const after = await db.model('CreditRecord').findById(credit._id);
+      assert.deepEqual([after.amount_owed, after.payments.map(p => [p.amount, p.balance_after])], [120, [[80, 120]]]);
+      const done = await get(row.id);
+      assert.deepEqual([done.status, done.totalKobo, done.dueKobo, done.receipt.payments.map(p => [p.amount, p.overpaid ?? 0])], ['completed', 8000, 8000, [[8000, 0]]]);
+      assert.deepEqual(await extras(), []);
+      const [submission] = (await db.model('PosCheckout').findById(row.id).lean()).payment_review.submissions;
+      assert.deepEqual([submission.amount_kobo, submission.overpaid_kobo ?? 0], [8000, 0], 'the CRM shows it all counted');
+    });
+
+    it('splits the extra when it is more than the rest of the debt', async () => {
+      const credit = await owe(), row = await repay(credit, 19000);
+      await review(row, 25000);
+      await decide(row.id, 'approve');
+      assert.equal((await db.model('CreditRecord').findById(credit._id)).amount_owed, 0);
+      assert.deepEqual((await extras()).map(e => [e.amount_kobo, e.parts[0].sent_kobo]), [[5000, 25000]]);
+    });
+
+    it('changes nothing when the payment is rejected, or is over by more than the limit', async () => {
+      const credit = await owe(), row = await repay(credit, 5000);
+      assert.equal((await review(row, 105001)).status, 400);
+      await review(row, 8000);
+      await decide(row.id, 'reject');
+      const open = await get(row.id);
+      assert.deepEqual([open.dueKobo, open.remainingKobo], [5000, 5000]);
+      assert.equal((await db.model('CreditRecord').findById(credit._id)).amount_owed, 200);
+      assert.deepEqual(await extras(), []);
+    });
+  });
+
   describe('unfinished checkouts', () => {
     it('lets a manager cancel a checkout the customer left after paying cash, and only once', async () => {
       const row = await create('left-after-cash');
