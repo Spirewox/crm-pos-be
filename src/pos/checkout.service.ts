@@ -15,7 +15,7 @@ import { paymentReconciliationQueue } from '../events/payment-reconciliation';
 import { saveLiveNotice } from '../events/live-notices';
 import { checkReceiptPhoto, receiptPhotoKey, storeReceiptPhoto, type UploadedPhoto } from './payment-review-photo';
 import { safeMessage } from './payment-trace';
-import { allParts, fitPart, fitReviewPart, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
+import { allParts, fitPart, fitPartWithExtra, partTotals, partsView, receiptPayments, saleMethod, salePaymentType, storedParts, type PartMethod, type PartTotals, type PaymentPart } from './payment-parts';
 import { naira, type OfflinePayments, type OfflineReviewPayment } from './offline-sale';
 import { lineKobo, toKobo } from './money';
 
@@ -789,7 +789,8 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Cash the cashier counted: a confirmed part of `amountKobo`, no more than what's still to pay. Cash may
+   * Cash the cashier counted and kept: a confirmed part of `amountKobo`, which may be a little over what's still
+   * to pay (a debt with kobo in it can't be paid exactly); the extra is listed as overpaid straight away. Cash may
    * take over a live Moniepoint request (the customer paid another way). Safe to retry with the same clientPartId.
    */
   async manual(user: PosJwtPayload, id: string, input: any) {
@@ -814,15 +815,20 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
         throw new BadRequestException('The received method does not match this attempt; choose another account');
       }
       const { parts } = await this.parts(row);
-      const fit = fitPart(row.due_kobo, parts, received, true);
+      const fit = fitPartWithExtra(row.due_kobo, parts, received);
       if (!fit.ok) throw new BadRequestException(fit.reason);
       const now = new Date(), account = String(input.account).trim(), reason = String(input.reason).trim();
       const externalReference = String(input.externalReference || '').trim();
-      row.manual = { actor: user.sub, actualMethod: input.actualMethod, account, reason, externalReference, amountKobo: received, at: now, attemptId: null };
+      row.manual = { actor: user.sub, actualMethod: input.actualMethod, account, reason, externalReference, amountKobo: fit.countedKobo, at: now, attemptId: null };
       await this.supersede(row, fit.replace);
-      this.ensureParts(row).push({ id: partId(), client_part_id: clientPartId, method: 'Cash', channel: 'manual', amount_kobo: received,
+      const part: PaymentPart = { id: partId(), client_part_id: clientPartId, method: 'Cash', channel: 'manual', amount_kobo: fit.countedKobo,
+        ...(fit.overpaidKobo > 0 ? { overpaid_kobo: fit.overpaidKobo } : {}),
         status: 'confirmed', reference: externalReference || undefined, account, reason, confirmed_at: now,
-        confirmed_by: new Types.ObjectId(user.sub), confirmed_by_name: staff.full_name });
+        confirmed_by: new Types.ObjectId(user.sub), confirmed_by_name: staff.full_name };
+      await this.extraToDebt(row, part);
+      row.manual.amountKobo = part.amount_kobo;
+      this.ensureParts(row).push(part);
+      await this.listOverpaid(row, part);
       await this.settle(row, 'manual');
     });
     return this.view(await this.model('PosCheckout').findById(id));
@@ -1080,7 +1086,7 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
       if (!collecting(row)) throw new ConflictException('This checkout cannot be sent for review');
       // Split payments: this part only, no more than what's still to pay (it may take over a live Moniepoint request).
       // A round figure a little over is accepted; only what's owed counts (specs/pos-overpayment.md).
-      const fit = fitReviewPart(row.due_kobo, (await this.parts(row)).parts, amount);
+      const fit = fitPartWithExtra(row.due_kobo, (await this.parts(row)).parts, amount);
       if (!fit.ok) throw new BadRequestException(fit.reason);
       return fit;
     };
@@ -1178,17 +1184,17 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * A repayment sent for more than the amount being repaid: while the customer still owes on this credit, the
-   * extra pays that first, and only what's beyond the debt is overpaid. Done on approval, against what is owed
-   * then, so a rejected payment leaves the repayment as it was.
+   * extra pays that first, and only what's beyond the debt is overpaid. Done when the money is confirmed (cash at
+   * once, a reviewed `submission` on approval), so a rejected payment leaves the repayment as it was.
    */
-  private async extraToDebt(row: any, part: PaymentPart, submission: any) {
+  private async extraToDebt(row: any, part: PaymentPart, submission?: any) {
     if (row.kind !== 'repayment' || !part.overpaid_kobo) return;
     const credit = await this.model('CreditRecord').findById(row.credit);
     if (!credit || ['Clear', 'Voided'].includes(credit.status)) return;
     const toDebt = Math.min(part.overpaid_kobo, kobo(credit.amount_owed) - row.due_kobo);
     if (toDebt <= 0) return;
     row.due_kobo += toDebt; row.total_kobo += toDebt;
-    for (const sent of [part, submission]) {
+    for (const sent of submission ? [part, submission] : [part]) {
       sent.amount_kobo += toDebt;
       sent.overpaid_kobo -= toDebt;
       if (!sent.overpaid_kobo) delete sent.overpaid_kobo;
@@ -1196,20 +1202,21 @@ export class CheckoutService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * A reviewer approved a transfer or card part the customer overpaid (specs/pos-overpayment.md). The sale
+   * The customer overpaid a part: cash the cashier kept, or a transfer or card a reviewer approved
+   * (`decision`). See specs/pos-overpayment.md. The sale
    * counts only what was owed; the extra is listed on "money to give back" with origin 'overpaid', where the
    * CRM marks it given back or kept for the customer. One record per checkout, adding up its overpaid parts.
    */
-  private async listOverpaid(row: any, part: PaymentPart, decision: any) {
+  private async listOverpaid(row: any, part: PaymentPart, decision?: any) {
     if (!part.overpaid_kobo) return;
     const now = new Date();
     await this.db.db!.collection(CASH_TO_GIVE_BACK).updateOne({ checkout: row._id, origin: 'overpaid' }, {
       $setOnInsert: { checkout: row._id, origin: 'overpaid', hub: row.hub, client_sale_id: row.client_sale_id, kind: row.kind,
         customer: row.customer ?? null, customer_name: row.customer_name ?? null, cashier: row.cashier, cashier_name: row.cashier_name,
-        total_kobo: row.total_kobo, approved_by: decision.by ?? null, approved_by_name: decision.by_name ?? null, status: 'open', created_at: now },
+        total_kobo: row.total_kobo, approved_by: decision?.by ?? null, approved_by_name: decision?.by_name ?? null, status: 'open', created_at: now },
       $inc: { amount_kobo: part.overpaid_kobo },
       $push: { parts: { method: part.method, channel: part.channel, amount_kobo: part.overpaid_kobo, sent_kobo: part.amount_kobo + part.overpaid_kobo,
-        reference: part.reference ?? null, confirmed_at: now, confirmed_by_name: decision.by_name ?? null } } as any,
+        reference: part.reference ?? null, confirmed_at: now, confirmed_by_name: decision?.by_name ?? part.confirmed_by_name ?? null } } as any,
       $set: { updated_at: now },
     }, { upsert: true, session: this.session() });
   }

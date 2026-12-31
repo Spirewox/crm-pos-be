@@ -152,12 +152,12 @@ When a reviewer cancels a sale that already has confirmed parts, the POS worker 
   given_back_by?, given_back_by_name?, given_back_at?, given_back_note? }   // the given_back fields are set by the CRM
 ```
 
-### Overpaid transfer or card (specs/pos-overpayment.md)
+### Overpaid cash, transfer or card (specs/pos-overpayment.md)
 
-Customers often send a round figure a little over what they owe. A review part (`payment-review`) may be up to
+Customers often pay a round figure a little over what they owe. A cash part (`confirm-received`) or a review part (`payment-review`) may be up to
 ₦1,000 (`OVERPAY_CAP_KOBO`) more than what's still to pay, after taking over any live Moniepoint request. More is
-refused with "That's more than ₦1,000.00 over the ₦X still to pay. Check the amount." Cash and Moniepoint keep the
-old rule.
+refused with "That's more than ₦1,000.00 over the ₦X still to pay. Check the amount." Moniepoint
+charges the exact amount. For cash, the amount is what the cashier kept after giving any change.
 
 - The part's and the submission's `amount_kobo` is what counts towards the sale; `overpaid_kobo` is the extra.
   The customer sent the two together. `due_kobo`, the sale's `payments`, `payment_type` and `amount_paid` never
@@ -168,6 +168,9 @@ old rule.
   sale. When the customer chose to repay less than they owe and sent a little more, approval puts the extra on the
   rest of that debt first (`extraToDebt`): `due_kobo`, `total_kobo` and the part grow by it, and only what's beyond
   the debt stays `overpaid_kobo`.
+- Cash is confirmed at once, so its extra goes on the debt or on the list below straight away, with no
+  `approved_by`; the part's `confirmed_by_name` is the cashier. It stays in the drawer, so the till adds it to
+  the shift's expected cash.
 - On approval the POS worker writes a `pos_cash_to_give_back` record with `origin: 'overpaid'` (one per checkout,
   `amount_kobo` adding up its overpaid parts; each part also has `sent_kobo`), `approved_by`, `approved_by_name`. The
   CRM closes it as given back or kept for the customer (`status: 'kept'`, a record only: no balance is created).

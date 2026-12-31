@@ -33,7 +33,7 @@ export type PaymentPart = {
   /** Why a part stopped counting (a reviewer cancelled, Moniepoint paid for it instead, …). */
   note?: string;
   /**
-   * A transfer or card part only (specs/pos-overpayment.md): what the customer sent beyond what was still
+   * Never on a Moniepoint part (specs/pos-overpayment.md): what the customer paid beyond what was still
    * to pay. `amount_kobo` is the part that counts towards the sale; the customer sent amount + overpaid.
    */
   overpaid_kobo?: number;
@@ -128,16 +128,16 @@ export function fitPart(dueKobo: number, parts: PaymentPart[], amount: number, c
   return { ok: true, replace };
 }
 
-/** The most a transfer or card part may be over what's still to pay (₦1,000, agreed 2026-12-19). */
+/** The most a cash, transfer or card part may be over what's still to pay (₦1,000, agreed 2026-12-19; cash 2026-12-31). */
 export const OVERPAY_CAP_KOBO = 100_000;
 
 /**
- * Whether a transfer or card part sent for review fits (specs/pos-overpayment.md). Customers often send a
+ * Whether a cash, transfer or card part fits (specs/pos-overpayment.md). Customers often pay a
  * round figure a little over what they owe: up to OVERPAY_CAP_KOBO more is accepted. Only what's still to pay
  * (after taking over every live Moniepoint request) counts towards the sale; the rest is `overpaidKobo`.
- * Cash gives change instead, and Moniepoint charges the exact amount, so they keep `fitPart`.
+ * Moniepoint charges the exact amount, so it keeps `fitPart`.
  */
-export function fitReviewPart(dueKobo: number, parts: PaymentPart[], amount: number):
+export function fitPartWithExtra(dueKobo: number, parts: PaymentPart[], amount: number):
   { ok: true; replace: string[]; countedKobo: number; overpaidKobo: number } | { ok: false; reason: string } {
   const fit = fitPart(dueKobo, parts, amount, true);
   if (fit.ok) return { ...fit, countedKobo: amount, overpaidKobo: 0 };

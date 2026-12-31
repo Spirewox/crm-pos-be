@@ -169,7 +169,7 @@ describe('split payments', () => {
     const after = await get(fresh.id);
     assert.equal(after.paidKobo, 16001);
     assert.equal(after.heldKobo, 0, 'the replaced request no longer holds money');
-    assert.equal((await cash(fresh, 4000, 'over')).status, 400);
+    assert.equal((await cash(fresh, 4000 + 100000, 'over')).status, 400);
     assert.equal(live.status, 201);
   });
 
@@ -259,7 +259,7 @@ describe('split payments', () => {
     assert.equal(await db.db.collection('pos_cash_to_give_back').countDocuments(), 1);
   });
 
-  describe('transfer and card overpayment (specs/pos-overpayment.md)', () => {
+  describe('overpayment (specs/pos-overpayment.md)', () => {
     const records = () => db.db.collection('pos_cash_to_give_back').find().sort({ created_at: 1 }).toArray();
 
     it('accepts a transfer over what is still to pay, counts only what is owed and lists the extra once approved', async () => {
@@ -305,9 +305,29 @@ describe('split payments', () => {
       assert.match(refused.data.message, /more than ₦1,000\.00 over the ₦140\.00 still to pay/);
       assert.equal((await review(row, 14000 + 100000, { n: 2 })).status, 201, 'exactly ₦1,000 over is fine');
       assert.equal((await review(row, 500, { n: 3 })).status, 400, 'nothing is left to pay');
-      // Cash keeps its rule: no part over what is left (the cashier gives change instead).
+      // Cash has the same limit; Moniepoint charges the exact amount.
       const other = await create('overpaid-cash');
-      assert.equal((await cash(other, 20001)).status, 400);
+      const tooMuch = await cash(other, 20000 + 100001);
+      assert.equal(tooMuch.status, 400);
+      assert.match(tooMuch.data.message, /more than ₦1,000\.00 over the ₦200\.00 still to pay/);
+      assert.equal((await moniepoint(other, { amountKobo: 20001 })).status, 400);
+    });
+
+    it('takes cash a little over: the sale counts what was owed and the extra is listed at once, once', async () => {
+      const row = await create('overpaid-cash-sale');
+      const paid = await cash(row, 20500, 'cash-once');
+      assert.equal(paid.status, 201, JSON.stringify(paid.data));
+      assert.equal(paid.data.status, 'completed');
+      assert.deepEqual(paid.data.parts.map(p => [p.method, p.amountKobo, p.overpaidKobo]), [['Cash', 20000, 500]]);
+      assert.deepEqual(paid.data.receipt.payments.map(p => [p.method, p.amount, p.overpaid]), [['Cash', 20000, 500]]);
+      const record = await sale('overpaid-cash-sale');
+      assert.deepEqual([record.amount, record.amount_paid, record.payments.map(p => p.amount)], [200, 200, [200]]);
+      assert.equal((await cash(row, 20500, 'cash-once')).status, 201, 'a retry changes nothing');
+      const [extra, ...others] = await records();
+      assert.equal(others.length, 0);
+      assert.deepEqual([extra.origin, extra.amount_kobo, extra.status, extra.approved_by_name], ['overpaid', 500, 'open', null], 'nobody reviewed it');
+      assert.deepEqual(extra.parts.map(p => [p.method, p.amount_kobo, p.sent_kobo]), [['Cash', 500, 20500]]);
+      assert.ok(extra.parts[0].confirmed_by_name);
     });
 
     it('drops the overpayment with a rejected part', async () => {
@@ -387,7 +407,7 @@ describe('split payments', () => {
   it('splits the upfront part of a partial-credit sale', async () => {
     const row = await create('partial-split', { paymentMode: 'partial_credit', upfrontKobo: 8000, dueDate: '2099-01-01' });
     assert.equal(row.remainingKobo, 8000);
-    assert.equal((await cash(row, 9000)).status, 400);
+    assert.equal((await cash(row, 9000 + 100000)).status, 400);
     await cash(row, 3000);
     await review(row, 5000);
     await decide(row.id, 'approve');
@@ -533,6 +553,26 @@ describe('split payments', () => {
       await decide(row.id, 'approve');
       assert.equal((await db.model('CreditRecord').findById(credit._id)).amount_owed, 0);
       assert.deepEqual((await extras()).map(e => [e.amount_kobo, e.parts[0].sent_kobo]), [[5000, 25000]]);
+    });
+
+    it('takes a round cash figure for a debt with kobo in it', async () => {
+      const credit = await owe();
+      await db.db.collection('creditrecords').updateOne({ _id: credit._id }, { $set: { amount_owed: 193.3 } });
+      const row = await repay(credit, 19330);
+      const paid = await cash(row, 20000);
+      assert.equal(paid.status, 201, JSON.stringify(paid.data));
+      const after = await db.model('CreditRecord').findById(credit._id);
+      assert.deepEqual([after.amount_owed, after.status, after.payments.map(p => p.amount)], [0, 'Clear', [193.3]]);
+      assert.deepEqual((await extras()).map(e => [e.kind, e.amount_kobo, e.parts[0].sent_kobo]), [['repayment', 670, 20000]]);
+    });
+
+    it('puts extra cash on the rest of the debt first', async () => {
+      const credit = await owe(), row = await repay(credit, 5000);
+      const paid = await cash(row, 8000);
+      assert.deepEqual([paid.data.status, paid.data.dueKobo, paid.data.parts.map(p => [p.amountKobo, p.overpaidKobo])], ['completed', 8000, [[8000, 0]]]);
+      const after = await db.model('CreditRecord').findById(credit._id);
+      assert.deepEqual([after.amount_owed, after.payments.map(p => [p.amount, p.balance_after])], [120, [[80, 120]]]);
+      assert.deepEqual(await extras(), []);
     });
 
     it('changes nothing when the payment is rejected, or is over by more than the limit', async () => {
